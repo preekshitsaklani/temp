@@ -1,0 +1,3 @@
+-r requirements.txt
+# Optional: creates synthetic test workbooks and checks that the Public copy is readable.
+openpyxl>=3.1
