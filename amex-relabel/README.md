@@ -1,174 +1,343 @@
-# AMEX Restricted → AMEX Public relabeler (Excel, Word, PDF check)
+# AMEX Restricted → mask PII → AMEX Public (Excel, Word, PDF)
 
-This tool saves **verified AMEX Public copies** of AMEX Restricted **Excel and Word** files so your existing PII-masking app can process them. It also **inspects PDFs** read-only and tells you which ones need a label change, but it can't change a PDF's label (see [PDF files](#pdf-files)).
+Version 3 adds **PII masking** to the existing relabel tool. Supported files are masked **while they are still Restricted**, validated, and only then given the **AMEX Public** label.
 
-| File type | Inspect (label + protection) | Relabel Restricted → Public |
-|---|---|---|
-| Excel `.xlsx .xlsm .xlsb .xltx .xltm` | Yes | Yes, by desktop Excel |
-| Word `.docx .docm .dotx .dotm` | Yes | Yes, by desktop Word |
-| PDF `.pdf` | Protection state only | No supported API: the tool lists them with the supported manual routes |
-| Legacy `.xls .doc` | No | No: save as `.xlsx`/`.docx` first (built-in labels need the modern formats) |
+| Script | What it does |
+|---|---|
+| `sanitize.py` (**new, main tool**) | Identify → check protection and rights → mask → validate → classify → publish → audit, for Excel, Word and PDF |
+| `relabel.py` (v2, kept) | Label change only (no masking). `sanitize.py` reuses its Office runner, label and publishing code |
+| `diagnose.py` | Environment checks: Python, pywin32, Excel/Word labeling, PyMuPDF, file format and protection |
+| `make_synthetic.py` | Fictional-PII test files (`.xlsx`, `.docx`, `.pdf`) |
 
-Excel and Word make the label change themselves, through the documented Office object model (`Workbook.SensitivityLabel` / `Document.SensitivityLabel` → `GetLabel`, `CreateLabelInfo`, `SetLabel`), under the work account signed in to Office. Your Microsoft Purview policy is enforced as usual: downgrade justification, usage rights and encryption. The tool never edits file XML or removes encryption itself.
+Everything runs inside one Python process: no CMD, PowerShell, batch files or child processes. You can use your IDE's **Run** button.
 
-- Source files are never opened for writing. A staging copy in `%LOCALAPPDATA%\AmexRelabel\staging` is relabeled, saved, reopened and verified. Only then is it published as `<name>_Public<ext>`.
-- It needs no CMD, PowerShell, batch files or child processes. Everything runs inside one Python process, so it works from an IDE's **Run** button.
-- It checks each result three ways: label ID and tenant ID after the change, the persisted label after reopening, and the file's own state (unencrypted ZIP package vs encrypted container). It also confirms with a SHA-256 hash that the source is unchanged.
-- You can give it several files and folders at once. One failing file doesn't stop the others.
+---
 
-## What was wrong with the previous version
+## 1. Feasibility summary
 
-**Confirmed from the code:**
+| Format | Mask PII | Apply Public after validation | How |
+|---|---|---|---|
+| Excel `.xlsx .xlsm .xlsb .xltx .xltm` (Restricted, Purview-encrypted) | **Yes** | **Yes** | Desktop Excel (COM), your identity and rights |
+| Word `.docx .docm .dotx .dotm` (Restricted, Purview-encrypted) | **Yes** | **Yes** | Desktop Word (COM), your identity and rights |
+| PDF, unprotected | **Yes** (true redaction) | **No**: Python can't label PDFs; output is reported as *needs label* | PyMuPDF |
+| PDF, standard encryption (password/permission flags) | Only if its flags allow Modify + Copy, or you have the owner password | No | PyMuPDF, flags enforced by this tool |
+| PDF, Purview/RMS-protected (your case) | **No: blocked**, with the exact requirements | No | Needs rights or an IT-built MIP SDK service (see §3) |
+| Office file with a password (not a label) | No (blocked) | No | Remove the password in Office if you're allowed to |
+| Legacy `.xls .doc` | No | No | Save as `.xlsx`/`.docx` first |
 
-- `--inspect` ran inside a hidden worker process (`subprocess` → `relabel.py --excel-worker`). Your traceback (lines 360 → 220 → 185) is that worker's stderr, passed on by the parent. It failed at `win32job.CreateJobObject(None, None)`.
-- A normal Win32 failure there (`pywintypes.error`) would have been caught at old line 208 and shown as a one-line message. So the exception that got out was either a different type, or the first half of a chained traceback, where a second error happened during cleanup (`excel.Quit()`, `CoUninitialize`). **The last line of that traceback (`SomeError: message`) identifies it.** Run `diagnose.py --probe-job-object` to reproduce it with full codes.
-- The Job Object was **not needed** for labeling. It existed only so the parent could kill Excel after a timeout. The same goes for the other process-control calls: enumerating every process, and opening Excel's process with terminate and quota rights. Endpoint-security products monitor exactly this kind of call from script interpreters. All of it is gone.
-- Label display names were hard-coded (`amex/axp restricted`), and a name mismatch stopped the run. Only GUIDs are enforced now; a name difference is logged as a warning.
-- The staging copy was written next to the source, which may be a OneDrive or SharePoint-synced folder. It's now written to a local folder.
-- The code never checked that the "Public" copy was actually unencrypted, which is what openpyxl and pandas need.
+**Why Excel and Word work:** desktop Office opens a Purview-encrypted file with the signed-in user's license. The Office object model can then read and change the content and the label, inside Office. Purview enforces your usage rights the whole time. You need these rights on the Restricted files ([Microsoft Learn: Configure usage rights](https://learn.microsoft.com/purview/rights-management-usage-rights)):
+- **Allow Macros (OBJMODEL)** for programmatic access;
+- **Edit** and **Save** to write the masked copy;
+- the right to remove encryption when the Public label has none (**Full Control/OWNER** includes it).
 
-**Likely causes (not confirmed, ranked):**
-1. Endpoint protection or application control (EDR, Defender ASR, WDAC, AppLocker) blocks job-object or process-handle operations on Office processes.
-2. Your IDE or packaged Python (e.g. the Microsoft Store build) runs Python inside a restrictive job or sandbox. `diagnose.py` prints `IsProcessInJob`.
-3. pywin32 isn't installed for the interpreter that `sys.executable` pointed to in the worker.
+Your label policy must also allow the downgrade, usually with a justification.
 
-## How it works now
+**Why your PDFs can't be processed automatically:** see §3. In short, the content is encrypted for the Rights Management service. Python has no supported way to decrypt it. Microsoft's own SDK only lets an unattended program extract content when the user holds **OWNER or EXTRACT**, and your PDFs grant neither.
 
-1. For each file, a dedicated thread initializes COM (single-threaded apartment). This avoids apartment conflicts with IDE consoles such as Spyder or Jupyter. The thread starts its **own hidden Excel or Word** (`DispatchEx`), with macros, alerts and link updates disabled.
-2. If automation connects to an Excel or Word instance that is already in use, the tool stops and never closes or kills that instance.
-3. If the app doesn't finish within the timeout (for example, a hidden sign-in or permission dialog), only the process the tool started is terminated. For Excel the tool finds it from `Application.Hwnd`. Word has no `Hwnd`, so the tool gives its hidden window a unique caption and looks that up.
-4. Every Office or Windows error is reported with its HRESULT/winerror in hex, Office's description and a hint. Full tracebacks go to `logs\relabel_YYYYMMDD.log`.
+---
 
-## Install (no shell needed)
+## 2. Architecture (`sanitize.py`)
 
-You need Windows, Microsoft 365 Apps desktop Excel and Word with built-in sensitivity labels, signed in with your work account, and Python 3.9 or later.
-
-Install the packages into **the same interpreter your IDE uses**. Use one of these:
-
-- your IDE's package manager (PyCharm: *Settings → Python Interpreter → +*; VS Code / Spyder: their package panels), or
-- this, pasted into the IDE's Python console:
-  ```python
-  import subprocess, sys
-  subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", r"C:\path\to\amex-relabel\requirements-dev.txt"])
-  ```
-  (This runs pip directly, without CMD or PowerShell. If your company has a Python package mirror, pip uses its normal configuration.)
-
-| Package | Needed? | Why |
-|---|---|---|
-| `pywin32` | **Yes** | Excel and Word COM automation |
-| `openpyxl` | Optional | Synthetic Excel files; checks that a Public `.xlsx` is readable |
-| `python-docx` | Optional | Synthetic Word files; checks that a Public `.docx` is readable |
-| `pandas` | No | Not used by this tool (your masking app may still use it) |
-
-PDF inspection needs no extra package.
-
-## Configure once
-
-1. Run `inspect` on one Restricted and one Public Excel or Word file (below) to read their label and tenant GUIDs, or ask your Purview administrator for them. The same labels apply to Excel and Word.
-2. Copy `labels.example.json` to `labels.json` and fill in the GUIDs. `name` is informational only.
-
-## Run
-
-**From an IDE:** open `relabel.py`, fill in `RUN_CONFIG` at the top (`mode`, `paths`, `justification` …), or leave the fields empty to be prompted, and click **Run**. `paths` can list files and folders.
-
-**From any Python console or run configuration:**
-
-```text
-python relabel.py inspect "C:\Work\Book.xlsx" "C:\Work\Letter.docx" "C:\Work\Scan.pdf"
-python relabel.py inspect "C:\Work\Incoming" [--recursive]
-python relabel.py relabel "C:\Work\Incoming" --justification "Approved by <manager>, ticket <id>"
-    [--recursive] [--output-dir D:\LocalWork] [--timeout 300] [--config labels.json] [--debug]
+```
+input files/folders
+  │
+  ├─ 1 Identify (detect.py, read-only bytes)
+  │     ZIP + [Content_Types].xml → Excel/Word, unencrypted
+  │     OLE + DRMEncryptedDataSpace → Office, Purview/RMS     OLE + StrongEncryptionDataSpace → Office, password
+  │     %PDF + MicrosoftIRMServices → PDF, Purview/RMS        %PDF + /Encrypt → PDF, standard encryption
+  │     extension ≠ content, legacy binary, unknown → BLOCKED
+  │
+  ├─ Excel/Word ───────────────────────────────────────────────────────────────────────────
+  │   2 copy to %LOCALAPPDATA%\AmexRelabel\staging (copy stays Restricted + encrypted)
+  │   3 dedicated hidden Excel/Word (STA thread, own process, watchdog) opens it as YOU
+  │       read-only open → BLOCKED (no Edit right) · label ≠ Restricted GUID → FAILED
+  │   4 preflight: protection, tracked changes, pivot caches, data model, connections,
+  │       embedded objects, macros → BLOCKED per policy (nothing changed)
+  │   5 mask via object model (engine_excel.py / engine_word.py) → Save   [still Restricted]
+  │   6 reopen → full rescan (Office) → any finding → BLOCKED, Public never applied
+  │   7 SetLabel(AMEX Public, justification) → confirm → Save
+  │   8 reopen read-only → verify label GUIDs → rescan again → optional Save-as-PDF export
+  │   9 output unencrypted? → independent package scan of every XML part (package_scan.py)
+  │      still encrypted under Public → FAILED (unless --allow-encrypted-output)
+  │  10 publish <name>_Public<ext> (never overwrites, hash-verified), delete staging copy
+  │
+  ├─ PDF ──────────────────────────────────────────────────────────────────────────────────
+  │   Purview → BLOCKED (never opened) · standard encryption → flags/passwords enforced
+  │   redact (PyMuPDF) → remove annotations/forms/links/attachments/JS/metadata/bookmarks
+  │   → save unencrypted to staging → reopen → rescan text + every PDF object string
+  │   → publish <name>_Masked.pdf, status NEEDS LABEL
+  │
+  └─ 11 audit report logs\reports\*.json and log logs\relabel_YYYYMMDD.log
+        (counts, locations, label GUIDs, hashes, rights decisions; never PII values)
 ```
 
-The old forms `relabel.py --inspect PATH` and `relabel.py PATH` still work.
+**Data-protection properties**
+- The source file is never opened for writing; its SHA-256 is checked before and after.
+- Unmasked content never exists unencrypted. Masking happens in Office's memory and is saved into the still-Restricted staging copy. The Public label is applied only after validation. PDFs are redacted in memory.
+- If anything fails, nothing is published and the staging copy is deleted. A source either gets all of its outputs or none.
+- Logs and reports contain PII kinds and locations (sheet position + cell address, story number, page number, XML part name), never the values. Sheet names aren't logged.
+- The tool never edits file XML, never removes encryption itself, and never removes sheet, document or PDF protection.
 
-- **Folders** expand to their Excel, Word and PDF files. Earlier `*_Public.*` outputs and Office lock files (`~$…`) are skipped.
-- `inspect` prints, for each file: its type, the label name, label ID and tenant ID (Excel/Word), and whether the file is encrypted.
-- `relabel` asks for the justification once, processes every Excel and Word file, and lists PDFs as **MANUAL**. At the end it prints a summary (OK / FAILED / MANUAL) and writes a JSON audit report to `logs\reports\`. The report contains paths, hashes, labels, the justification and timestamps, and no file content.
-- **Exit codes:** `0` all done, `1` at least one file failed, `2` no failures but some PDFs still need the manual step.
+**Modules**
 
-If Office applies the Public label but the saved file is **still encrypted**, nothing is published for that file. This happens when the Public label itself encrypts, or when your account can't remove encryption. Use `--allow-encrypted-output` only if that is expected.
-
-> The `_Public` copies are unencrypted and still contain PII until your masking app has run. Keep them in a local, non-synced folder (`--output-dir`) and delete them once the masked output exists.
-
-## PDF files
-
-**This tool can't change a PDF's label, and no Python script can do it in a supported way on your laptop.** Microsoft's Office object model (`SensitivityLabel`) exists only for Word, Excel and PowerPoint files. There's no Excel/Word COM call or official Python library for the label on an existing PDF. Changing the label or encryption bytes inside the PDF directly would bypass Purview, so the tool doesn't do it.
-
-What the tool *does* for PDFs: `inspect` reads the file's bytes (nothing is decrypted or changed) and reports one of these states:
-
-| State | Meaning for your masking app |
+| File | Role |
 |---|---|
-| `PDF, not encrypted` | PDF libraries can read it. If its label doesn't encrypt, you may not need a label change before masking. |
-| `PDF protected by Microsoft Purview / Rights Management` | Encrypted by a label (Microsoft's `MicrosoftIRMServices` protection). PDF libraries can't read it until the label is changed by a supported tool. |
-| `PDF with encryption (for example a password)` | Not a Purview label. The PDF's password or its owner is needed. |
+| `detect.py` | Real format + protection from file signatures ([MS-OFFCRYPTO] data-space names, PDF security handler) |
+| `pii_rules.py` | Detection rules (email, SSN format, Luhn-valid cards, phone, column headers, custom patterns, plug-in detector), masking tokens, policies |
+| `engine_excel.py` | Excel masking + validation through COM |
+| `engine_word.py` | Word masking + validation through COM |
+| `engine_pdf.py` | PDF rights decision, redaction and validation (PyMuPDF) |
+| `package_scan.py` | Independent, read-only scan of unencrypted Office output packages |
+| `sanitize.py` | Pipeline, CLI/IDE entry point, audit |
+| `relabel.py` | Shared Office runner (watchdog, dedicated instance), label read/apply, publishing; also the v2 relabel-only CLI |
 
-The PDF's label *name* can't be read without Microsoft's SDK. Check it in Microsoft Edge, which opens protected PDFs, or in the Purview File Explorer labeler.
+---
 
-**Supported ways to change a PDF from Restricted to Public**. Use whichever your company provides:
+## 3. PDF investigation
 
-1. **File Explorer + Microsoft Purview Information Protection client** (if IT installed it). Microsoft lists `.pdf` among the file types the client labels and protects. Select one or several PDFs, right-click, and use the sensitivity labeling option. It asks for the justification and enforces the same policy.
-2. **SharePoint / OneDrive in the browser**, if your tenant has enabled PDF support for sensitivity labels. Open the PDF in the browser and use **Sensitivity**.
-3. **Re-create the PDF from its Word or Excel source**, if you have it. Relabel the source with this tool, open the `_Public` file in Office, and use **File > Save As > PDF**. Microsoft documents that a PDF created this way inherits the document's label, and its encryption, if any. Check the PDF afterwards with `inspect`.
+### Standard PDF encryption vs Purview/RMS protection
 
-After changing a PDF with any of these, run `python relabel.py inspect <file.pdf>`. It should show `PDF, not encrypted` before you give it to your masking app.
+| | Standard PDF security (ISO 32000) | Purview / RMS-protected PDF |
+|---|---|---|
+| Marker in the file | `/Encrypt` dictionary, `/Filter /Standard` | Security handler `MicrosoftIRMServices` ("Microsoft IRM Protection for PDF"); the real document is an encrypted payload inside a wrapper PDF |
+| Key | Derived from a user/owner password (the user password is often empty) | Issued per user by the Azure Rights Management service after sign-in |
+| Permissions | `/P` flags (print, modify, copy, annotate, forms, accessibility …). Honoring them is up to each reader | Usage rights (VIEW, EDIT, PRINT, EXTRACT, OWNER …) in a signed license, enforced by Microsoft-aware apps |
+| Who can open it | Any PDF library, given the password | Edge, Adobe Acrobat/Reader with MIP support, the Purview client, MIP SDK apps, after you sign in |
+| Python (PyMuPDF/pypdf/pdfplumber) | Can open with the password | **Can't** decrypt: unknown security handler, and the key comes from the RMS service |
 
-If your company wants PDF relabeling fully automated, the official options need IT: the Purview client's `Set-FileLabel` PowerShell cmdlet (PowerShell is blocked on your laptop), the Microsoft Information Protection (MIP) SDK (C++/.NET, with an Entra ID app registration), or SharePoint auto-labeling policies.
+The viewer message *"This file is protected by Microsoft Purview Information Protection"* means a Purview/RMS PDF. `inspect` reports it as `protection: purview`.
 
-## Troubleshooting
+**Your viewer's allowed/restricted list.** It shows allowed: content copying for accessibility, printing; restricted: commenting, editing, form filling, signing. These are PDF permission flags as your viewer presents them. For a protected PDF they reflect the restrictions the viewer enforces from the protection (or the wrapper). They are **not** extra rights for a program. Either way, the list contains **no Edit and no Copy/Extract**. Microsoft's MIP SDK guidance says an application without a user interface must check that **OWNER or EXTRACT** is present before it exposes decrypted content, and "it's the responsibility of application developers to both check and enforce rights" ([MIP SDK: access checks](https://learn.microsoft.com/information-protection/develop/concept-accesscheck)). **Printing permission doesn't authorize extracting, rewriting or unprotecting the content**, so this tool doesn't treat it as if it did.
 
-Start with `python diagnose.py --file "C:\Work\Book.xlsx" --file "C:\Work\Letter.docx" --file "C:\Work\Scan.pdf"`. Add `--probe-job-object` to capture the old error. Excel and Word are checked separately. Each step prints its own result and full exception details, and the output is saved to `logs\diagnose_<pid>.txt`.
+### Why "Print to PDF" and "Save as PDF" behave differently
 
-| Message contains | Meaning / action |
-|---|---|
-| `pywin32 is not installed for this Python interpreter` | Install it into the interpreter path shown |
-| `0x80020006` (DISP_E_UNKNOWNNAME) on SensitivityLabel | This Office build or labeling mode has no `SensitivityLabel` API. Update Microsoft 365 Apps, and ask IT whether built-in labeling is enabled (the legacy AIP add-in doesn't expose it). |
-| `did not accept the Public label`, scode `0x80070005` | Policy or usage rights refuse the downgrade, or the Public label isn't published to you |
-| `Expected the configured Restricted label` | `labels.json` GUIDs don't match. Run `inspect`. |
-| `did not confirm the Public label` | Office didn't apply the change, e.g. a required justification or a mandatory-label policy. Try the same change manually in Excel or Word. |
-| `still an encrypted container` | Your account lacks Full Control (OWNER) to remove encryption, or the Public label encrypts |
-| `did not finish within N seconds` | A hidden prompt (sign-in, permissions) appeared. Open the file in desktop Excel/Word once, sign in, retry. |
-| `Could not identify the background Word process` | The tool couldn't find Word's hidden window. Labeling still works, but a timeout can't stop Word: end `WINWORD.EXE` in Task Manager if needed. |
-| `0x800706BA` / `0x800706BE` | The Office app stopped or crashed during the call |
-| `already in use` | Close all Excel (or Word) windows and retry |
-| `legacy .doc files can't carry built-in sensitivity labels` | Save it as `.docx` (or `.xls` as `.xlsx`) first |
-| winerror `5` (Access is denied) | Endpoint or application-control policy. Send the `diagnose.py` output to IT. |
+Microsoft documents PDF support for labeled Office files ([Use sensitivity labels in Office apps, PDF support](https://learn.microsoft.com/purview/sensitivity-labels-office-apps#pdf-support)):
+- **Save As / Export / Send a copy as PDF** is the supported path. The PDF **inherits the label**, and on Windows also its **encryption**. Opening it then needs a MIP-aware viewer.
+- **Print to PDF** goes through a printer driver. It is **not supported** for keeping labels. Office warns that the result loses protection, can require a justification, and can block it when a label is mandatory.
 
-## Microsoft Purview and Office limitations
+So Save-as-PDF gives a labeled (and, for Restricted, encrypted) PDF, while Print-to-PDF gives an unlabeled copy or is refused, depending on policy. That is the inconsistency you saw. This tool uses only the supported path: `--export-pdf` calls Office's `ExportAsFixedFormat` on the **sanitized, Public-labeled** document. The audit report then states whether the Public label GUID is present in the PDF's metadata (best-effort check). Confirm the label in Edge or Acrobat.
 
-- A downgrade succeeds only if your label policy allows it (often with a justification). Removing encryption needs the **Full Control (OWNER)** usage right or Rights Management owner status. Programmatic (object model) access to encrypted content needs **Allow Macros (OBJMODEL)**. See Microsoft Learn: *Configure usage rights for Azure Rights Management*.
-- Downgrades are audited by Purview, with your justification.
-- Only Microsoft 365 Apps with built-in labeling expose `SensitivityLabel`. Legacy `.doc`/`.xls` files aren't supported for built-in labels.
-- Python libraries (openpyxl, python-docx, pandas, PDF libraries) can't read encrypted Restricted files. `inspect` shows this as "encrypted container" or "PDF protected …".
-- Labels on PDFs can't be changed through Office automation (see [PDF files](#pdf-files)).
+### Technology evaluation
 
-## Testing
+| Technology | Recognizes Purview protection | Authenticated access | Reads label | Processes content within existing rights | App registration / admin approval | Sanitized output with classification | Usable here |
+|---|---|---|---|---|---|---|---|
+| **Office COM (Excel/Word), used here** | Yes, opens transparently | Your Office sign-in | Yes, `SensitivityLabel.GetLabel` | Yes; needs OBJMODEL + Edit; Office enforces rights | No | **Yes**, `SetLabel` after masking | **Yes, Office files only** |
+| **MIP SDK** (C++, .NET, Java preview) | Yes (Office files and PDF) | Yes (Entra ID/MSAL, user or service) | Yes | Yes, and the app must check OWNER/EXTRACT for headless decryption | **Yes**: app registration with *Azure Rights Management Services, user_impersonation* and *Microsoft Information Protection Sync Service, UnifiedPolicy.User.Read*, **admin consent** | Yes; can label/protect PDFs | Not from Python; an IT-built .NET/C++ service |
+| **Purview Information Protection client** (File Explorer labeler, `Set-FileLabel`, `Get-FileStatus`) | Yes | Your sign-in | Yes | Labels/protects only; doesn't mask | IT installs the client; cmdlets need PowerShell | Can label the PDF you produced | File Explorer: **yes, manual**; PowerShell is blocked on your laptop |
+| **Microsoft Graph** (`extractSensitivityLabels` with `Files.Read.All`, `assignSensitivityLabel`) for SharePoint/OneDrive files | Server-side | App/delegated token | Yes | Doesn't mask content | **Yes**: app registration and consent; `assignSensitivityLabel` is a protected, metered API that needs approval | Assigns labels; PDF support isn't stated in the API docs, so verify it | Needs IT |
+| **Azure RMS directly** (legacy RMS SDKs) | Yes | Yes | Template info | Same rights model | Yes | Superseded by the MIP SDK | No |
+| **Adobe Acrobat/Reader + MIP integration** | Yes (opens MIP-protected PDFs after sign-in) | Your sign-in | Shows the label | Acrobat enforces your rights. Redaction needs Edit, which your PDFs deny | Acrobat Pro licence; Adobe MIP setup by IT | Not documented for automated relabeling of a redacted output | Manual only; automating protected PDFs through Acrobat is not documented, so not used |
+| **PyMuPDF** (used here) | **No.** This tool detects the handler itself and blocks | PDF passwords only | No | Reads `/P` flags but doesn't enforce them; **this tool enforces them** | No (AGPL licence review needed) | True redaction; **no label** | Yes, for unprotected/standard-encrypted PDFs |
+| **pypdf** | No | PDF passwords only | No | Reads flags; no true redaction | No | No | Not used |
+| **pdfplumber / pdfminer.six** | No | PDF passwords only | No | Text extraction only, can't write | No | No | Not used (could be an extra validator) |
+| **Python.NET** hosting the MIP .NET SDK | Through the SDK | Through the SDK | Through the SDK | Same OWNER/EXTRACT rule | Same app registration + admin consent | Through the SDK | Technically possible, but Microsoft doesn't support it with Python. A small C# service owned by IT is the supported shape |
+| **Native SDK via ctypes/cffi** | Through the SDK | Through the SDK | Through the SDK | Same | Same | Same | Unsupported glue; not recommended |
 
-**Automated tests (any OS, no Office):** `python -m unittest discover -s tests -v`
+### What is needed to process your Purview-protected PDFs (pick one)
 
-Fake COM objects for Excel and Word exercise the full flow:
-- label checks: label mismatch, already Public, no label, policy rejection with codes, unconfirmed label, name-only mismatch
-- output safety: still-encrypted output, no-overwrite publishing, source change detection
-- process handling: the timeout watchdog (including finding Word by caption), never touching a user's Excel or Word
-- PDFs and batches: PDF protection detection (plain, password, Purview), PDF relabel guidance, mixed batches that continue after a failure, and folder expansion
-- entry points: the CLI and `RUN_CONFIG`
+1. **Best: start from the source.** Mask the Word/Excel original with `sanitize.py --export-pdf`, which gives a validated `_Public.pdf` made by Office's Save-as-PDF.
+2. **Rights:** the document owner or Purview admin grants you **EXTRACT (Copy)** or **OWNER (Full Control)**, or relabels the PDF. Then use the Purview client to remove the protection *if the policy allows it*, and run `sanitize.py` on the resulting unprotected PDF.
+3. **Automation at scale:** IT builds a .NET/C++ service on the MIP SDK. It needs the app registration above with admin consent, runs under identities that hold OWNER/EXTRACT, and either redacts or calls this tool on the decrypted copy inside a controlled environment. It then labels the output with the SDK.
 
-The read checks also run against real synthetic `.xlsx` and `.docx` files.
+---
 
-**End-to-end on Windows, with fictional data only:**
+## 4. What gets masked
 
-1. `python make_synthetic.py C:\Temp\T\syn.xlsx` and `python make_synthetic.py C:\Temp\T\syn.docx`. Open each in Excel/Word, apply **AMEX Restricted**, save, close.
-2. For a PDF: open the labeled `syn.docx` in Word, use **File > Save As > PDF** to make `syn.pdf` (it inherits the Restricted label).
-3. `python diagnose.py --file C:\Temp\T\syn.xlsx --file C:\Temp\T\syn.docx --file C:\Temp\T\syn.pdf`: every step should be `OK`.
-4. `python relabel.py inspect C:\Temp\T`: shows the Restricted GUIDs for the Excel and Word files, and the protection state of all three.
-5. `python relabel.py relabel C:\Temp\T --justification "Synthetic test"`: `syn_Public.xlsx` and `syn_Public.docx` are created, and `syn.pdf` is listed as MANUAL. Exit code `2`. The report shows the Public GUIDs, `output_container: zip` and `source_unchanged: true`.
-6. Open the `_Public` files in Excel and Word: the label shows AMEX Public. Change `syn.pdf` with one of the [PDF routes](#pdf-files), then `inspect` it again.
-7. Run your masking app on the Public files.
-8. Negative checks: run step 5 again (outputs exist, and `_Public` files are skipped as inputs), use wrong GUIDs in `labels.json`, give an empty justification, and try an unlabeled file, a Public file and a `.doc` file. Each should fail with a clear message while the other files are still processed. Afterwards, check Task Manager for leftover `EXCEL.EXE`/`WINWORD.EXE` processes and `%LOCALAPPDATA%\AmexRelabel\staging` for leftover files; there should be none.
+Masking tokens: `[EMAIL] [SSN] [CARD] [PHONE] [NAME] [ADDRESS] [DOB] [ACCOUNT]`, configurable. Cards can be configured as `[CARD-0005]`.
 
-## Supported alternatives if Office COM is blocked
+**Detection** (`pii_rules.py`):
+- **Rule-based:** email addresses; SSN-format numbers `123-45-6789`, plus unformatted 9-digit ones as an option; 13–19 digit card numbers that pass the Luhn check; North-American phone formats.
+- **Excel columns by header:** *Full Name, Email, Phone, SSN, Card Number, Account Number, Address, Date of Birth …*, in the sheet's first used row and in Excel table headers. Every value below the header is masked.
+- **Your own rules:** `custom_patterns` (regular expressions) and `custom_detector`, a `module:function` that returns `(start, end, kind)`. This is where you plug in your existing masking logic. **Names and addresses inside free text can't be found reliably by rules.** Use the custom detector for them.
 
-- **Purview Information Protection client**: File Explorer labeler (manual, supports Office files and PDFs), or `Set-FileLabel` (needs PowerShell, which is blocked on your laptop).
-- **Microsoft Graph `driveItem: assignSensitivityLabel`** for files in SharePoint or OneDrive. Needs an Entra ID app registration and admin consent; it's a protected, metered API.
-- **Microsoft Information Protection (MIP) SDK** (C++/.NET) File API. Needs an app registration.
-- A manual relabel in Excel or Word by an authorized user, which is your current workflow.
+**Excel:**
+- **Masked:**
+  - cell values and formulas on every sheet, including hidden and very hidden ones. A formula with PII in its text, or whose recalculated result contains PII, is replaced by its masked value. Formulas that only reference masked cells stay formulas.
+  - header-defined columns
+  - notes: removed by default, or masked. Threaded comments are removed.
+  - hyperlinks containing PII (removed; the cell text is masked)
+  - text boxes, shapes, SmartArt, alt text, chart titles
+  - page headers and footers (including first/even page)
+  - sheet names, defined names
+  - document properties and custom properties (`MSIP_Label_*` label metadata is never touched)
+  - "remove personal information on save" is set
+- **Blocked by default:**
+  - pivot caches (policy `refresh` rebuilds them from the masked cells and drops old items)
+  - Power Pivot data model
+  - connections, queries and external links (a refresh could bring PII back)
+  - pictures and embedded objects (policy `remove` or `allow`)
+  - protected sheets
+
+**Word:**
+- **Masked:**
+  - every story range, following `NextStoryRange`: body, tables, all section headers and footers (first/odd/even), footnotes, endnotes, text frames and linked text boxes, comments (when kept)
+  - text boxes in the body and in headers/footers
+  - shapes and inline-shape alt text
+  - hyperlinks
+  - fields whose code or result contains PII (unlinked to plain text, then masked)
+  - hidden text (searched with hidden text shown)
+  - document properties and document variables
+  - comments: removed by default
+  - **Track Changes is switched off before masking**, so no deleted PII is left in a revision
+
+  Masking uses Word's Find/Replace, which keeps the surrounding formatting.
+- **Blocked by default:**
+  - editing restrictions
+  - existing tracked changes (policy `accept` accepts them)
+  - pictures, charts (their embedded workbook) and embedded objects
+  - macros
+
+**PDF (unprotected or permitted):**
+- PII found in the page text is **removed from the content stream** (true redaction, not a black box over text).
+- Annotations, form fields, links, attachments, JavaScript, metadata, XMP, bookmarks and hidden text are removed.
+- Images are blocked by default, because text in an image needs OCR. Set policy `pdf_images` to `remove` (removes all images) or to `allow` (after you review them).
+
+**Validation layers:**
+1. Office rescan after masking. It must find nothing, or the Public label is never applied.
+2. Office rescan after labeling, from a read-only reopen.
+3. Package scan of the unencrypted output. It reads every XML part and attribute, including shared strings, comments, chart caches, pivot records, custom XML, docProps and relationship targets. This catches anything the object model didn't reach.
+4. PDFs: page text in two extractions, plus every string in every PDF object.
+
+Binary parts (pictures, embedded objects, VBA) can't be scanned. They block publishing unless policy `embedded_content` is `allow`.
+
+---
+
+## 5. Install (no shell needed)
+
+Requirements:
+- Windows
+- Microsoft 365 Apps desktop Excel and Word with built-in sensitivity labeling, signed in with your work account
+- Python 3.9+
+
+Install into **the interpreter your IDE uses**, either with the IDE's package manager or by pasting this into its Python console:
+
+```python
+import subprocess, sys
+base = r"C:\path\to\amex-relabel"
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", base + r"\requirements.txt"])
+# Optional:
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", base + r"\requirements-pdf.txt"])  # PDF redaction
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", base + r"\requirements-dev.txt"])  # test files
+```
+
+| Package | Needed for | Notes |
+|---|---|---|
+| `pywin32` | Excel/Word (required) | |
+| `pymupdf` | PDF redaction (optional) | **AGPL-3.0** or a commercial licence from Artifex: get approval first. Without it, PDFs are reported as blocked and Office files are unaffected |
+| `openpyxl`, `python-docx` | `make_synthetic.py`, tests (optional) | |
+| `pandas` | not used | |
+
+## 6. Configure
+
+1. `labels.json`: copy `labels.example.json` and fill in the Restricted and Public label GUIDs and the tenant GUID. Run `python relabel.py inspect <file>` on a Restricted file and a Public file to read them. Only GUIDs are enforced; names are informational.
+2. `masking.json` (optional): copy `masking.example.json`. It contains tokens, header rules, `custom_patterns`, `custom_detector` and these **policies**:
+
+| Policy | Default | Options |
+|---|---|---|
+| `comments` | `remove` | `mask` |
+| `embedded_content` | `fail` | `remove`, `allow` |
+| `tracked_changes` | `fail` | `accept` |
+| `pivot_caches` | `fail` | `refresh` |
+| `data_model` | `fail` | `allow` |
+| `external_connections` | `fail` | `warn` |
+| `pdf_images` | `fail` | `remove`, `allow` |
+| `remove_personal_information` | `true` | `false` |
+
+## 7. Run
+
+**IDE:** open `sanitize.py`, fill in `RUN_CONFIG` (`mode`, `paths`, `justification`, `classification` …), and click **Run**.
+
+**Python console / run configuration:**
+
+```text
+python sanitize.py inspect "C:\Work\Incoming" [--recursive]
+python sanitize.py run "C:\Work\Incoming" --justification "Masked per ticket <id>"
+       [--classification public|keep] [--export-pdf] [--output-dir D:\Local\Out]
+       [--masking-config masking.json] [--config labels.json] [--pdf-password-prompt] [--timeout 600] [--debug]
+```
+
+- `--classification public` (the default) gives `<name>_Public<ext>` with AMEX Public. `keep` gives `<name>_Masked<ext>`, which stays AMEX Restricted (masked but not downgraded), for when the Public label isn't permitted yet.
+- `--export-pdf` also writes `<name>_Public.pdf` from the sanitized Office file.
+- Statuses in the summary and report:
+  - **OK**: published and labeled
+  - **NEEDS LABEL**: redacted PDF without a label
+  - **BLOCKED**: not permitted or not safe; the message says exactly what is needed
+  - **FAILED**: an error
+- Exit codes: `0` all OK, `1` a failure, `2` some files blocked or needing a label, `130` canceled.
+- Redacted PDFs need a label: use the Purview client (File Explorer → Sensitivity), SharePoint/OneDrive, or produce them with `--export-pdf` instead.
+
+`relabel.py` (label change without masking) works as before: `python relabel.py inspect|relabel …`.
+
+## 8. Permission and configuration messages
+
+| Message | Limitation | Enterprise permission / configuration needed |
+|---|---|---|
+| `opened the file read-only: your usage rights don't include Edit/Save` | No EDIT/SAVE right on the Restricted file | Owner or Purview admin grants Edit (Co-Author/Co-Owner) |
+| Office can't open the file / `0x80070005` | No VIEW or OBJMODEL right, or not signed in | Usage rights including **Allow Macros (OBJMODEL)**; sign in to Office |
+| `did not accept the Public label` | Label policy forbids the downgrade, or Public isn't published to you | Label policy change by the Purview admin |
+| `saved file is still encrypted` | The Public label encrypts, or you can't remove encryption | **Full Control (OWNER)**, or a Public label without encryption |
+| `SensitivityLabel` `0x80020006` | No built-in labeling in this Office build | Microsoft 365 Apps with built-in labeling (not the legacy AIP add-in) |
+| `protected by Microsoft Purview` (PDF) | RMS decryption isn't available to Python; no EXTRACT/OWNER | See §3: the source document, rights, or a MIP SDK service with app registration + admin consent |
+| `security settings don't allow MODIFY and COPY` (PDF) | PDF permission flags | The PDF's owner password or an unprotected copy from the owner |
+| `editing restrictions` / `Sheet n is protected` | Document/sheet protection | The owner removes the protection |
+| `pivot cache`, `data model`, `connections`, `picture`, `tracked change`, `macros` | Content the tool can't safely mask | Change the policy in `masking.json` (where safe), or fix it in a copy |
+| `Validation failed … (n findings)` | PII left in the locations listed | Review those locations; extend the rules or the custom detector |
+| `PDF redaction needs PyMuPDF` | Library not installed | Install `requirements-pdf.txt` (after the licence review) |
+
+Other Office errors (timeouts, `0x800706BA`, `already in use`, Word process lookup) are explained by the hint text in each message. Start with `python diagnose.py --file <file> …`. It saves its output to `logs\diagnose_<pid>.txt`.
+
+## 9. Not possible with Python alone
+
+- Decrypting or redacting **Purview/RMS-protected PDFs**. This needs the RMS service through Microsoft clients or the MIP SDK, plus OWNER/EXTRACT rights.
+- **Reading or applying sensitivity labels on PDFs.** Use the Purview client, SharePoint/OneDrive, the MIP SDK, or Office's Save-as-PDF from a labeled document.
+- Reading Office content or labels **without desktop Office** for encrypted files.
+- Finding PII **inside images or scans** (needs OCR), and reliably finding **free-text names and addresses** (needs your detector or an NER model).
+- Masking inside **pivot caches, the Power Pivot data model, embedded OLE objects and macros**. These are blocked instead.
+
+## 10. Testing
+
+`python -m unittest discover -s tests -v`
+
+- `tests/test_sanitize.py` runs the whole Excel and Word pipelines against fake object models (`tests/fakes_office.py`), on any OS. The fakes write a real encrypted stand-in while the file is Restricted, and a real OOXML package once it's Public, so the independent package scan checks what was "saved". Covered:
+  - every masked area
+  - Public applied only after validation (a write that Office "ignores" blocks the file, and the label is never changed)
+  - the `keep` classification
+  - policy blocks: pivot cache, pictures, protected sheet, connections, tracked changes, editing restrictions, inline pictures
+  - wrong label, read-only open, still-encrypted output, no overwrite
+  - Word PDF export
+  - Purview PDF, extension mismatch, password-encrypted Office files
+  - batches that continue after a failure
+  - a check that the audit report contains no PII
+- `tests/test_components.py` uses **real libraries on real synthetic files**:
+  - rules
+  - format detection
+  - package scan of real `.xlsx`/`.docx`
+  - **real PyMuPDF redaction**: PII gone from the text and the bytes, annotations, forms and bookmarks removed
+  - permission enforcement: print-only blocked, wrong owner password blocked, owner password accepted, user password
+  - image policy
+- `tests/test_relabel.py`: the v2 relabel tests.
+
+**What was tested where:**
+- In this build environment (Linux), all **101 tests pass** with PyMuPDF 2.2, openpyxl and python-docx installed. Without PyMuPDF, 96 pass and 5 are skipped. The CLI was also run on synthetic PDFs.
+- **Not tested here: real Excel, Word or Purview.** No Windows or Office is available in this environment. The COM calls follow Microsoft's documented object model, but run the steps below before using real data.
+
+**Windows end-to-end, with fictional data only:**
+1. `python make_synthetic.py C:\Temp\T\syn.xlsx`, `… syn.docx`, `… syn.pdf`. In Word, also add a text box and a footnote containing an email address. Apply **AMEX Restricted** to the `.xlsx`/`.docx` and save.
+2. `python diagnose.py --file C:\Temp\T\syn.xlsx --file C:\Temp\T\syn.docx --file C:\Temp\T\syn.pdf`
+3. `python sanitize.py inspect C:\Temp\T`: Office files show `purview` and the Restricted GUIDs.
+4. `python sanitize.py run C:\Temp\T --justification "Synthetic test" --export-pdf --output-dir C:\Temp\Out`
+5. Check:
+   - the `_Public` files open with AMEX Public and contain only tokens where PII was;
+   - `syn_Masked.pdf` is redacted and reported as NEEDS LABEL;
+   - the report shows `package_scan: passed`.
+6. In Word, use Save as PDF on the *Restricted* `syn.docx`, then run `sanitize.py run` on that PDF. It must be **BLOCKED** with the Purview requirements.
+7. Negative checks:
+   - add a picture, add a tracked change, protect a sheet (each → BLOCKED);
+   - run twice (outputs exist → FAILED, no overwrite);
+   - use wrong GUIDs in `labels.json`.
+
+   Afterwards there should be no leftover `EXCEL.EXE`/`WINWORD.EXE` processes and nothing in `%LOCALAPPDATA%\AmexRelabel\staging`.
+
+## 11. Earlier issue: `CreateJobObject` traceback (v2)
+
+The v1 tool ran Excel through a hidden worker process and created a Windows Job Object (`relabel.py:185`). That call is unnecessary for labeling, and it is the kind of process-control call that endpoint security watches. Version 2 removed the worker process, the Job Object, process enumeration and terminate/quota handles. It runs a dedicated hidden Office instance in an STA thread, with a watchdog that can stop only that instance. The last line of the original traceback identifies the exact exception. `python diagnose.py --probe-job-object` reproduces the old call with full error codes.

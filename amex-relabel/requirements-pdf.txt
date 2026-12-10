@@ -1,0 +1,5 @@
+-r requirements.txt
+# Optional: redaction of unprotected PDFs, or PDFs whose permissions allow it (engine_pdf.py).
+# PyMuPDF is AGPL-3.0 licensed (commercial licenses from Artifex): get approval before deployment.
+# Tested with PyMuPDF 2.2.
+pymupdf>=2.2

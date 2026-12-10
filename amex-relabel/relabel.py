@@ -288,7 +288,7 @@ def expand_paths(values, recursive=False):
             found = sorted(
                 p.resolve() for p in raw.glob(pattern)
                 if p.is_file() and p.suffix.lower() in FORMATS and not p.name.startswith("~$")
-                and not p.stem.endswith("_Public")  # Skip outputs of earlier runs.
+                and not p.stem.endswith(("_Public", "_Masked"))  # Skip outputs of earlier runs.
             )
             if not found:
                 errors[str(value)] = f"No Excel, Word or PDF files in folder: {raw.resolve()}"
