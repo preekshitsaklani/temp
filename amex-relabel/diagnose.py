@@ -1,15 +1,15 @@
-"""Collect the exact environment and exception details for Excel label automation.
+"""Collect the exact environment and exception details for Excel and Word label automation.
 
 Each step runs on its own and prints its full exception (type, HRESULT/winerror in
-hex, Excel's description and the traceback), so one failure does not hide the next.
-Nothing is modified: a workbook given with --workbook is opened read-only.
+hex, Office's description and the traceback), so one failure does not hide the next.
+Nothing is modified: files given with --file are opened read-only.
 
     python diagnose.py
-    python diagnose.py --workbook "C:\\Work\\Book.xlsx"
+    python diagnose.py --file "C:\\Work\\Book.xlsx" --file "C:\\Work\\Letter.docx" --file "C:\\Work\\Scan.pdf"
     python diagnose.py --probe-job-object     # Repeats the old tool's CreateJobObject call
 
 Share the printed output (or logs\\diagnose_*.txt) with your IT or Purview team.
-It contains no workbook content.
+It contains no file content.
 """
 
 from __future__ import annotations
@@ -96,48 +96,50 @@ def probe_job_object():
     return "CreateJobObject succeeded here. The new relabel.py no longer uses it."
 
 
-@step("Excel automation: start a dedicated hidden Excel, read version and labeling support")
-def excel_info(workbook, timeout):
-    workbook = relabel.workbook_path(workbook) if workbook else None
+def office_info(office_app, path, timeout):
+    """Start a dedicated hidden Excel or Word, read its version and labeling support."""
+    path = relabel.document_path(path) if path else None
 
-    def task(excel, backend):
-        info = [
-            f"Excel version={excel.Version} build={excel.Build}",
-            f"OperatingSystem={excel.OperatingSystem}",
-            f"PID={backend.process_id(excel)}",
-        ]
-        book = excel.Workbooks.Add()
+    def task(app, backend):
+        info = [f"{office_app.name} version={getattr(app, 'Version', '?')} build={getattr(app, 'Build', '?')}",
+                f"PID={office_app.process_id(app, backend)}"]
+        document = office_app.documents(app).Add()
         try:
-            label = relabel.read_label(book, "A new blank workbook's label", required=False)
+            label = relabel.read_label(document, "A new blank file's label", required=False)
             info.append("SensitivityLabel API: available")
-            info.append(f"New-workbook default label: {label.describe() if label else '(none)'}")
+            info.append(f"New-file default label: {label.describe() if label else '(none)'}")
         finally:
-            relabel.close_quietly(book)
-            book = None
-        if workbook:
-            book = relabel.open_workbook(excel, workbook, True, backend.missing)
+            relabel.close_quietly(office_app, document)
+            document = None
+        if path:
+            document = relabel.open_document(office_app, app, path, True, backend.missing)
             try:
-                label = relabel.read_label(book, "The workbook's label", required=False)
-                info.append(f"Workbook label: {label.describe() if label else '(none)'}")
-                info.append(f"Workbook opened read-only: {book.ReadOnly}")
+                label = relabel.read_label(document, "The file's label", required=False)
+                info.append(f"File label: {label.describe() if label else '(none)'}")
+                info.append(f"File opened read-only: {document.ReadOnly}")
             finally:
-                relabel.close_quietly(book)
-                book = None
+                relabel.close_quietly(office_app, document)
+                document = None
         return info
 
-    lines = relabel.run_in_excel(task, timeout)
+    lines = relabel.run_in_office(task, office_app, timeout)
     return "\n    " + "\n    ".join(lines)
 
 
-@step("Workbook file state (first 8 bytes only)")
-def workbook_state(workbook):
-    path = relabel.workbook_path(workbook)
+excel_info = step("Excel automation: dedicated hidden Excel, version and labeling support")(office_info)
+word_info = step("Word automation: dedicated hidden Word, version and labeling support")(office_info)
+
+
+@step("File protection state (read-only byte check)")
+def file_state(path):
+    path = relabel.document_path(path)
     return f"{path}: {relabel.CONTAINER_TEXT[relabel.file_container(path)]}"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--workbook", help="Optional workbook to open read-only")
+    parser.add_argument("--file", action="append",
+                        help="Optional Excel, Word or PDF file to check read-only (repeatable)")
     parser.add_argument("--probe-job-object", action="store_true",
                         help="Repeat the old CreateJobObject call to capture its exact error")
     parser.add_argument("--timeout", type=int, default=120)
@@ -165,15 +167,19 @@ def main(argv=None):
         faulthandler.enable(file=sys.stderr)  # Prints a native stack if Python itself crashes.
         python_info()
         if os.name != "nt":
-            print("\nThis PC is not Windows: the Excel checks were skipped.")
+            print("\nThis PC is not Windows: the Excel and Word checks were skipped.")
         else:
             if pywin32_info():
                 job_membership()
                 if args.probe_job_object:
                     probe_job_object()
-                excel_info(args.workbook, args.timeout)
-        if args.workbook:
-            workbook_state(args.workbook)
+                files = args.file or []  # Validated inside each step, so a bad path can't stop the run.
+                excel_file = next((f for f in files if Path(f.strip('"')).suffix.lower() in relabel.EXCEL_FORMATS), None)
+                word_file = next((f for f in files if Path(f.strip('"')).suffix.lower() in relabel.WORD_FORMATS), None)
+                excel_info(relabel.EXCEL, excel_file, args.timeout)
+                word_info(relabel.WORD, word_file, args.timeout)
+        for path in args.file or []:
+            file_state(path)
         print("\n=== Summary")
         for title, status in RESULTS:
             print(f"{status:7} {title}")

@@ -1,3 +1,4 @@
 -r requirements.txt
-# Optional: creates synthetic test workbooks and checks that the Public copy is readable.
+# Optional: create synthetic test files and check that Public copies are readable by Python.
 openpyxl>=3.1
+python-docx>=1.1

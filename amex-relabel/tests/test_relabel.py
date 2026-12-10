@@ -1,4 +1,4 @@
-"""Tests that run anywhere (no Windows or Excel). Fake COM objects mirror the Office object model."""
+"""Tests that run anywhere (no Windows or Office). Fake COM objects mirror the Office object model."""
 
 from dataclasses import asdict
 import functools
@@ -13,28 +13,33 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import make_synthetic  # noqa: E402
 import relabel  # noqa: E402
 
 RESTRICTED = relabel.Label("AMEX Restricted", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
                            "cccccccc-cccc-4ccc-cccc-cccccccccccc")
 PUBLIC = relabel.Label("AMEX Public", "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", RESTRICTED.site_id)
-ENCRYPTED_BYTES = relabel.OLE_MAGIC + b"synthetic encrypted restricted workbook"
-PLAIN_BYTES = relabel.ZIP_MAGIC + b"synthetic unencrypted workbook"
+ENCRYPTED_BYTES = relabel.OLE_MAGIC + b"synthetic encrypted restricted file"
+PLAIN_BYTES = relabel.ZIP_MAGIC + b"synthetic unencrypted file"
+PDF_PLAIN = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+PDF_PASSWORD = b"%PDF-1.7\n1 0 obj\n<< >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 5 0 R >>\n%%EOF\n"
+PDF_PURVIEW = (b"%PDF-1.7\n1 0 obj\n<< /Type /EmbeddedFile >>\n"
+               b"(MicrosoftIRMServices Protected PDF.pdf)\nendobj\n%%EOF\n")
 
 
 class FakeComError(Exception):
     """Shaped like pywintypes.com_error."""
 
     def __init__(self, hresult, description, scode=None):
-        super().__init__(hresult, "Exception occurred.", (0, "Microsoft Excel", description, None, 0, scode), None)
+        super().__init__(hresult, "Exception occurred.", (0, "Microsoft Office", description, None, 0, scode), None)
         self.hresult = hresult
         self.strerror = "Exception occurred."
-        self.excepinfo = (0, "Microsoft Excel", description, None, 0, scode)
+        self.excepinfo = (0, "Microsoft Office", description, None, 0, scode)
         self.argerror = None
 
 
 class FakeOffice:
-    """Shared state: the labels Excel 'sees' per file, and policy behavior."""
+    """Shared state: the labels Office 'sees' per file, and policy behavior."""
 
     def __init__(self):
         self.labels = {}                 # path -> Label | None
@@ -43,11 +48,13 @@ class FakeOffice:
         self.ignore_set_label = False
         self.public_stays_encrypted = False
         self.hang_on_open = False
-        self.preexisting_workbooks = 0
+        self.preexisting_documents = 0
         self.released = threading.Event()
-        self.quit_calls = 0
+        self.quit_calls = []
         self.terminated = []
+        self.started = []
         self.on_open = None
+        self.last_justification = None
 
     def label_for(self, path):
         return self.labels.get(path, self.default_label)
@@ -64,34 +71,33 @@ class FakeLabelInfo:
 
 
 class FakeSensitivityLabel:
-    def __init__(self, book):
-        self.book = book
+    def __init__(self, document):
+        self.document = document
 
     def GetLabel(self):
-        return FakeLabelInfo(self.book.label)
+        return FakeLabelInfo(self.document.label)
 
     def CreateLabelInfo(self):
         return FakeLabelInfo()
 
     def SetLabel(self, info, context):
-        office = self.book.office
+        office = self.document.office
         if office.policy_denies:
             raise FakeComError(0x80020009, "The label change is blocked by policy.", 0x80070005)
         assert info.AssignmentMethod == relabel.MSO_ASSIGNMENT_METHOD_PRIVILEGED
         assert info.Justification
         office.last_justification = info.Justification
         if not office.ignore_set_label:
-            self.book.label = relabel.Label(info.LabelName, info.LabelId, info.SiteId)
-            self.book.Saved = False
+            self.document.label = relabel.Label(info.LabelName, info.LabelId, info.SiteId)
+            self.document.Saved = False
 
 
-class FakeBook:
+class FakeDocument:
     def __init__(self, office, path, read_only):
         self.office, self.path, self.ReadOnly = office, path, read_only
         self.label = office.label_for(path)
         self.Saved = True
         self.SensitivityLabel = FakeSensitivityLabel(self)
-        self.closed = False
 
     def Save(self):
         assert not self.ReadOnly
@@ -102,47 +108,50 @@ class FakeBook:
         self.Saved = True
 
     def Close(self, save_changes):
-        assert save_changes is False
-        self.closed = True
+        assert not save_changes  # Excel passes False, Word passes wdDoNotSaveChanges (0).
 
 
-class FakeWorkbooks:
+class FakeDocuments:
+    """Stands in for Excel's Workbooks and Word's Documents."""
+
     def __init__(self, office):
         self.office = office
-        self.open_books = [object()] * office.preexisting_workbooks
+        self.items = [object()] * office.preexisting_documents
 
     @property
     def Count(self):
-        return len(self.open_books)
+        return len(self.items)
 
     def __call__(self, index):
-        return self.open_books[index - 1]
+        return self.items[index - 1]
 
     def Open(self, path, *args):
+        # Excel: (Filename, UpdateLinks, ReadOnly, ...); Word: (FileName, ConfirmConversions, ReadOnly, ...)
         if self.office.hang_on_open:
             self.office.released.wait(10)
             raise FakeComError(0x800706BA, "The RPC server is unavailable.")
         if self.office.on_open:
             self.office.on_open(path, args)
-        book = FakeBook(self.office, path, args[1])
-        self.open_books.append(book)
-        return book
+        document = FakeDocument(self.office, path, args[1])
+        self.items.append(document)
+        return document
 
     def Add(self):
-        book = FakeBook(self.office, "Book1", False)
-        self.open_books.append(book)
-        return book
+        document = FakeDocument(self.office, "New", False)
+        self.items.append(document)
+        return document
 
 
-class FakeExcel:
-    def __init__(self, office):
-        self.office = office
-        self.Workbooks = FakeWorkbooks(office)
-        self.Visible = office.preexisting_workbooks > 0
+class FakeApp:
+    def __init__(self, office, progid):
+        self.office, self.progid = office, progid
+        self.Workbooks = self.Documents = FakeDocuments(office)
+        self.Visible = office.preexisting_documents > 0
         self.Hwnd = 1
+        self.Caption = ""
 
-    def Quit(self):
-        self.office.quit_calls += 1
+    def Quit(self, *args):
+        self.office.quit_calls.append((self.progid, args))
 
 
 class FakeBackend:
@@ -152,6 +161,7 @@ class FakeBackend:
         self.office = office
         self.initialized = 0
         self.uninitialized = 0
+        self.apps = []
 
     def initialize(self):
         self.initialized += 1
@@ -159,11 +169,19 @@ class FakeBackend:
     def uninitialize(self):
         self.uninitialized += 1
 
-    def start_excel(self):
-        return FakeExcel(self.office)
+    def start(self, progid):
+        self.office.started.append(progid)
+        app = FakeApp(self.office, progid)
+        self.apps.append(app)
+        return app
 
-    def process_id(self, excel):
+    def pid_from_hwnd(self, hwnd):
         return 4242
+
+    def pid_from_window(self, window_class, caption):
+        assert window_class == "OpusApp"
+        assert caption == self.apps[-1].Caption and caption.startswith("amex-relabel-")
+        return 5151
 
     def pump(self):
         pass
@@ -177,24 +195,26 @@ class FakeBackend:
 
 
 class Base(unittest.TestCase):
+    suffix = ".xlsx"
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
         self.staging = self.folder / "staging"
-        self.source = self.folder / "Synthetic Résumé.xlsx"
+        self.source = self.folder / f"Synthetic Résumé{self.suffix}"
         self.source.write_bytes(ENCRYPTED_BYTES)
-        self.output = self.folder / "Synthetic Résumé_Public.xlsx"
+        self.output = self.folder / f"Synthetic Résumé_Public{self.suffix}"
         self.office = FakeOffice()
         self.backend = FakeBackend(self.office)
-        self.run_excel = functools.partial(relabel.run_in_excel, backend_factory=lambda: self.backend)
+        self.run_office = functools.partial(relabel.run_in_office, backend_factory=lambda: self.backend)
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
 
-    def relabel(self, **kwargs):
-        options = dict(staging_dir=self.staging, run_excel=self.run_excel)
+    def relabel(self, source=None, **kwargs):
+        options = dict(staging_dir=self.staging, run_office=self.run_office)
         options.update(kwargs)
-        return relabel.relabel(self.source, RESTRICTED, PUBLIC, "  Approved synthetic test  ", **options)
+        return relabel.relabel(source or self.source, RESTRICTED, PUBLIC, "  Approved synthetic test  ", **options)
 
     def assert_only_source_left(self):
         self.assertEqual(sorted(p.name for p in self.folder.iterdir() if p.is_file()), [self.source.name])
@@ -206,6 +226,8 @@ class RelabelFlowTests(Base):
     def test_success_publishes_verified_unencrypted_copy_and_keeps_source(self):
         report = self.relabel()
         self.assertEqual(report["output"], str(self.output))
+        self.assertEqual(report["app"], "Excel")
+        self.assertEqual(self.office.started, ["Excel.Application"])
         self.assertEqual(self.output.read_bytes(), PLAIN_BYTES)
         self.assertEqual(self.source.read_bytes(), ENCRYPTED_BYTES)
         self.assertEqual(report["label_before"], asdict(RESTRICTED))
@@ -216,7 +238,7 @@ class RelabelFlowTests(Base):
         self.assertEqual(self.office.last_justification, "Approved synthetic test")
         self.assertEqual(list(self.staging.iterdir()), [])
         self.assertEqual((self.backend.initialized, self.backend.uninitialized), (1, 1))
-        self.assertEqual(self.office.quit_calls, 1)
+        self.assertEqual(self.office.quit_calls, [("Excel.Application", ())])
 
     def test_source_is_only_opened_through_a_staging_copy(self):
         opened = []
@@ -243,7 +265,7 @@ class RelabelFlowTests(Base):
             self.relabel()
         self.assert_only_source_left()
 
-    def test_unlabeled_workbook(self):
+    def test_unlabeled_file(self):
         self.office.default_label = None
         with self.assertRaisesRegex(relabel.RelabelError, "no sensitivity label"):
             self.relabel()
@@ -251,14 +273,14 @@ class RelabelFlowTests(Base):
 
     def test_policy_rejection_reports_codes(self):
         self.office.policy_denies = True
-        with self.assertRaises(relabel.ExcelError) as caught:
+        with self.assertRaises(relabel.OfficeError) as caught:
             self.relabel()
         message = str(caught.exception)
         self.assertIn("did not accept the Public label", message)
         self.assertIn("scode=0x80070005", message)
         self.assertIn("Access denied", message)
         self.assert_only_source_left()
-        self.assertEqual(self.office.quit_calls, 1)
+        self.assertEqual(len(self.office.quit_calls), 1)
 
     def test_label_never_confirmed(self):
         self.office.ignore_set_label = True
@@ -281,16 +303,16 @@ class RelabelFlowTests(Base):
 
     def test_name_mismatch_only_warns(self):
         self.office.default_label = relabel.Label("AEXP Restricted", RESTRICTED.label_id, RESTRICTED.site_id)
+        logging.disable(logging.NOTSET)
         with self.assertLogs("relabel", level="WARNING") as logs:
-            logging.disable(logging.NOTSET)
             self.relabel()
         self.assertTrue(any("Only the IDs are enforced" in line for line in logs.output))
         self.assertTrue(self.output.is_file())
 
-    def test_existing_output_stops_before_excel_runs(self):
+    def test_existing_output_stops_before_office_runs(self):
         self.output.write_bytes(b"existing")
         with self.assertRaisesRegex(relabel.RelabelError, "already exists"):
-            self.relabel(run_excel=lambda *a: self.fail("Excel should not run"))
+            self.relabel(run_office=lambda *a: self.fail("Office should not run"))
         self.assertEqual(self.output.read_bytes(), b"existing")
 
     def test_output_created_concurrently_is_not_overwritten(self):
@@ -302,44 +324,168 @@ class RelabelFlowTests(Base):
             self.relabel()
         self.assertEqual(self.output.read_bytes(), b"concurrent")
 
-    def test_empty_justification_stops_before_excel_runs(self):
+    def test_empty_justification_stops_before_office_runs(self):
         with self.assertRaisesRegex(relabel.RelabelError, "justification"):
             relabel.relabel(self.source, RESTRICTED, PUBLIC, "  ", staging_dir=self.staging,
-                            run_excel=lambda *a: self.fail("Excel should not run"))
+                            run_office=lambda *a: self.fail("Office should not run"))
 
     def test_changed_source_is_reported(self):
         def on_open(path, args):
             self.source.write_bytes(ENCRYPTED_BYTES + b"changed")
         self.office.on_open = on_open
-        with self.assertRaisesRegex(relabel.RelabelError, "source workbook changed"):
+        with self.assertRaisesRegex(relabel.RelabelError, "source file changed"):
             self.relabel()
 
 
-class ExcelRunnerTests(Base):
+class WordFlowTests(Base):
+    suffix = ".docx"
+
+    def test_word_file_is_relabeled_by_word(self):
+        report = self.relabel()
+        self.assertEqual(report["app"], "Word")
+        self.assertEqual(self.office.started, ["Word.Application"])
+        self.assertEqual(self.output.read_bytes(), PLAIN_BYTES)
+        self.assertEqual(report["label_after"], asdict(PUBLIC))
+        self.assertEqual(self.source.read_bytes(), ENCRYPTED_BYTES)
+        # Word quits with wdDoNotSaveChanges.
+        self.assertEqual(self.office.quit_calls, [("Word.Application", (0,))])
+
+    def test_word_process_found_by_unique_caption_for_timeouts(self):
+        self.office.hang_on_open = True
+        with patch.object(relabel, "TERMINATE_JOIN_SECONDS", 5):
+            with self.assertRaisesRegex(relabel.RelabelError, "Word did not finish"):
+                self.relabel(timeout=0.2)
+        self.assertEqual(self.office.terminated, [5151])
+
+    def test_word_policy_rejection(self):
+        self.office.policy_denies = True
+        with self.assertRaisesRegex(relabel.OfficeError, "did not accept the Public label"):
+            self.relabel()
+        self.assert_only_source_left()
+
+    def test_inspect_word_file(self):
+        report = relabel.inspect(self.source, run_office=self.run_office)
+        self.assertEqual((report["type"], report["label"], report["container"]), ("Word", asdict(RESTRICTED), "ole"))
+
+
+class PdfTests(Base):
+    def write_pdf(self, name, content):
+        path = self.folder / name
+        path.write_bytes(content)
+        return path
+
+    def test_pdf_protection_states(self):
+        self.assertEqual(relabel.file_container(self.write_pdf("a.pdf", PDF_PLAIN)), "pdf")
+        self.assertEqual(relabel.file_container(self.write_pdf("b.pdf", PDF_PASSWORD)), "pdf-encrypted")
+        self.assertEqual(relabel.file_container(self.write_pdf("c.pdf", PDF_PURVIEW)), "pdf-protected")
+
+    def test_pdf_marker_split_across_read_chunks(self):
+        path = self.write_pdf("d.pdf", b"%PDF-1.7\n" + b"x" * 50 + relabel.PDF_IRM_MARKER + b"\n%%EOF")
+        self.assertEqual(relabel.pdf_protection(path, chunk_size=16), "pdf-protected")
+
+    def test_inspect_pdf_needs_no_office(self):
+        path = self.write_pdf("e.pdf", PDF_PURVIEW)
+        report = relabel.inspect(path, run_office=lambda *a: self.fail("Office should not run for PDFs"))
+        self.assertEqual((report["type"], report["label_readable"], report["container"]),
+                         ("PDF", False, "pdf-protected"))
+
+    def test_relabel_pdf_explains_supported_routes(self):
+        path = self.write_pdf("f.pdf", PDF_PURVIEW)
+        with self.assertRaisesRegex(relabel.RelabelError, "cannot change a PDF's sensitivity label"):
+            relabel.relabel(path, RESTRICTED, PUBLIC, "x", run_office=lambda *a: self.fail("no Office"))
+        self.assertEqual(path.read_bytes(), PDF_PURVIEW)
+
+
+class BatchTests(Base):
+    def test_mixed_batch_continues_after_failures_and_lists_pdfs(self):
+        word = self.folder / "Letter.docx"
+        word.write_bytes(ENCRYPTED_BYTES)
+        pdf = self.folder / "Scan.pdf"
+        pdf.write_bytes(PDF_PURVIEW)
+        already = self.folder / "Done.xlsx"
+        already.write_bytes(ENCRYPTED_BYTES)
+        # The staging copy has a random name, so mark "Done" by watching which source is staged.
+        staged = {}
+        real_copy = relabel.shutil.copy2
+
+        def copy2(src, dst, *a, **k):
+            staged[str(dst)] = Path(src).name
+            return real_copy(src, dst, *a, **k)
+
+        self.office.label_for = lambda path: self.office.labels.get(
+            path, PUBLIC if staged.get(path) == "Done.xlsx" else RESTRICTED)
+        with patch.object(relabel.shutil, "copy2", copy2):
+            results = relabel.relabel_many(
+                [self.source, already, word, pdf], RESTRICTED, PUBLIC, "Approved",
+                staging_dir=self.staging, run_office=self.run_office)
+        statuses = [(Path(r["source"]).name, r["status"]) for r in results]
+        self.assertEqual(statuses, [(self.source.name, "ok"), ("Done.xlsx", "failed"),
+                                    ("Letter.docx", "ok"), ("Scan.pdf", "manual")])
+        self.assertIn("already has the Public label", results[1]["message"])
+        self.assertTrue((self.folder / "Letter_Public.docx").is_file())
+        self.assertEqual(results[3]["container"], "pdf-protected")
+
+    def test_expand_paths_from_folders(self):
+        (self.folder / "Letter.docx").write_bytes(ENCRYPTED_BYTES)
+        (self.folder / "Scan.pdf").write_bytes(PDF_PLAIN)
+        (self.folder / "notes.txt").write_text("ignored")
+        (self.folder / "~$lock.xlsx").write_bytes(b"")
+        (self.folder / "Old_Public.xlsx").write_bytes(PLAIN_BYTES)
+        sub = self.folder / "sub"
+        sub.mkdir()
+        (sub / "Deep.xlsm").write_bytes(ENCRYPTED_BYTES)
+        paths, errors = relabel.expand_paths([str(self.folder)])
+        self.assertEqual(sorted(p.name for p in paths), ["Letter.docx", "Scan.pdf", self.source.name])
+        self.assertEqual(errors, {})
+        paths, _ = relabel.expand_paths([str(self.folder)], recursive=True)
+        self.assertIn("Deep.xlsm", [p.name for p in paths])
+
+    def test_expand_paths_reports_bad_entries_without_stopping(self):
+        legacy = self.folder / "old.doc"
+        legacy.write_bytes(b"x")
+        paths, errors = relabel.expand_paths([str(self.source), str(legacy), str(self.folder / "missing.docx")])
+        self.assertEqual(paths, [self.source.resolve()])
+        self.assertIn("Save it as .docx", errors[str(legacy)])
+        self.assertIn("does not exist", errors[str(self.folder / "missing.docx")])
+
+
+class OfficeRunnerTests(Base):
     def test_timeout_stops_only_the_dedicated_excel(self):
         self.office.hang_on_open = True
         with patch.object(relabel, "TERMINATE_JOIN_SECONDS", 5):
             with self.assertRaisesRegex(relabel.RelabelError, "did not finish within 0.2 seconds"):
-                relabel.run_in_excel(relabel.inspect_task(str(self.source)), 0.2,
-                                     backend_factory=lambda: self.backend)
+                relabel.run_in_office(relabel.inspect_task(relabel.EXCEL, str(self.source)), relabel.EXCEL, 0.2,
+                                      backend_factory=lambda: self.backend)
         self.assertEqual(self.office.terminated, [4242])
 
-    def test_excel_already_in_use_is_never_closed_or_killed(self):
-        self.office.preexisting_workbooks = 1
-        with self.assertRaisesRegex(relabel.RelabelError, "already in use"):
-            relabel.run_in_excel(relabel.inspect_task(str(self.source)), 5, backend_factory=lambda: self.backend)
-        self.assertEqual(self.office.quit_calls, 0)
+    def test_office_already_in_use_is_never_closed_or_killed(self):
+        self.office.preexisting_documents = 1
+        for office_app in (relabel.EXCEL, relabel.WORD):
+            with self.subTest(app=office_app.name):
+                with self.assertRaisesRegex(relabel.RelabelError, "already in use"):
+                    relabel.run_in_office(relabel.inspect_task(office_app, str(self.source)), office_app, 5,
+                                          backend_factory=lambda: self.backend)
+        self.assertEqual(self.office.quit_calls, [])
         self.assertEqual(self.office.terminated, [])
-        self.assertEqual(self.backend.uninitialized, 1)
 
     def test_unexpected_error_keeps_type_and_codes(self):
-        def task(excel, backend):
+        def task(app, backend):
             raise FakeComError(0x80020006, None)
-        with self.assertRaises(relabel.ExcelError) as caught:
-            relabel.run_in_excel(task, 5, backend_factory=lambda: self.backend)
+        with self.assertRaises(relabel.OfficeError) as caught:
+            relabel.run_in_office(task, relabel.EXCEL, 5, backend_factory=lambda: self.backend)
         self.assertIn("hresult=0x80020006", str(caught.exception))
         self.assertIn("built-in sensitivity labeling", str(caught.exception))
-        self.assertEqual(self.office.quit_calls, 1)
+        self.assertEqual(len(self.office.quit_calls), 1)
+
+    def test_missing_pid_still_runs_but_cannot_kill(self):
+        self.backend.pid_from_hwnd = lambda hwnd: None
+        result = relabel.run_in_office(lambda app, backend: "done", relabel.EXCEL, 5,
+                                       backend_factory=lambda: self.backend)
+        self.assertEqual(result, "done")
+
+    def test_run_in_excel_compatibility_wrapper(self):
+        result = relabel.run_in_excel(lambda app, backend: app.progid, 5, backend_factory=lambda: self.backend)
+        self.assertEqual(result, "Excel.Application")
 
     def test_win32_error_description(self):
         error = SimpleNamespace(winerror=5, funcname="CreateJobObject", strerror="Access is denied.")
@@ -349,52 +495,72 @@ class ExcelRunnerTests(Base):
         self.assertIn("endpoint-security", text)
 
     def test_inspect_reports_label_and_encryption(self):
-        report = relabel.inspect(self.source, run_excel=self.run_excel)
+        report = relabel.inspect(self.source, run_office=self.run_office)
         self.assertEqual(report["label"], asdict(RESTRICTED))
         self.assertEqual(report["container"], "ole")
 
-    def test_inspect_unlabeled_workbook(self):
+    def test_inspect_unlabeled_file(self):
         self.office.default_label = None
-        self.assertIsNone(relabel.inspect(self.source, run_excel=self.run_excel)["label"])
+        self.assertIsNone(relabel.inspect(self.source, run_office=self.run_office)["label"])
 
 
 class HelperTests(Base):
-    def test_bad_extension(self):
-        path = self.folder / "legacy.xls"
+    def test_unsupported_extension(self):
+        path = self.folder / "notes.txt"
         path.touch()
-        with self.assertRaisesRegex(relabel.RelabelError, "Enter an Excel file"):
-            relabel.workbook_path(str(path))
+        with self.assertRaisesRegex(relabel.RelabelError, "supported files are"):
+            relabel.document_path(str(path))
+
+    def test_legacy_formats_explain_conversion(self):
+        for name, target in (("legacy.xls", ".xlsx"), ("legacy.doc", ".docx")):
+            path = self.folder / name
+            path.touch()
+            with self.assertRaisesRegex(relabel.RelabelError, f"Save it as \\{target}"):
+                relabel.document_path(str(path))
 
     def test_missing_file(self):
         with self.assertRaisesRegex(relabel.RelabelError, "does not exist"):
-            relabel.workbook_path(str(self.folder / "missing.xlsx"))
+            relabel.document_path(str(self.folder / "missing.xlsx"))
 
-    def test_excel_lock_file(self):
-        path = self.folder / "~$example.xlsx"
+    def test_office_lock_file(self):
+        path = self.folder / "~$example.docx"
         path.touch()
         with self.assertRaises(relabel.RelabelError):
-            relabel.workbook_path(str(path))
+            relabel.document_path(str(path))
 
     def test_quoted_unicode_path(self):
-        self.assertEqual(relabel.workbook_path(f' "{self.source}" '), self.source.resolve())
+        self.assertEqual(relabel.document_path(f' "{self.source}" '), self.source.resolve())
 
-    def test_braced_guids_from_excel_are_accepted(self):
+    def test_office_app_selection(self):
+        self.assertIs(relabel.office_app_for(Path("a.XLSB")), relabel.EXCEL)
+        self.assertIs(relabel.office_app_for(Path("a.dotm")), relabel.WORD)
+
+    def test_braced_guids_from_office_are_accepted(self):
         info = SimpleNamespace(LabelName="", LabelId="{" + RESTRICTED.label_id.upper() + "}",
                                SiteId=RESTRICTED.site_id)
-        book = SimpleNamespace(SensitivityLabel=SimpleNamespace(GetLabel=lambda: info))
-        self.assertTrue(relabel.read_label(book, "label").matches(RESTRICTED))
+        document = SimpleNamespace(SensitivityLabel=SimpleNamespace(GetLabel=lambda: info))
+        self.assertTrue(relabel.read_label(document, "label").matches(RESTRICTED))
 
     def test_invalid_identifier_reported(self):
         info = SimpleNamespace(LabelName="x", LabelId=RESTRICTED.label_id, SiteId="not-a-guid")
-        book = SimpleNamespace(SensitivityLabel=SimpleNamespace(GetLabel=lambda: info))
+        document = SimpleNamespace(SensitivityLabel=SimpleNamespace(GetLabel=lambda: info))
         with self.assertRaisesRegex(relabel.RelabelError, "invalid SiteId"):
-            relabel.read_label(book, "label")
+            relabel.read_label(document, "label")
 
     def test_file_container(self):
         self.assertEqual(relabel.file_container(self.source), "ole")
         plain = self.folder / "plain.xlsx"
         plain.write_bytes(PLAIN_BYTES)
         self.assertEqual(relabel.file_container(plain), "zip")
+
+    def test_python_read_check_on_real_synthetic_files(self):
+        xlsx = make_synthetic.build(self.folder / "syn.xlsx", 5)
+        docx_path = make_synthetic.build_docx(self.folder / "syn.docx", 5)
+        self.assertEqual(relabel.file_container(xlsx), "zip")
+        self.assertEqual(relabel.file_container(docx_path), "zip")
+        self.assertIn(relabel.check_python_can_read(xlsx), {"ok (openpyxl)", "skipped (library not installed)"})
+        self.assertIn(relabel.check_python_can_read(docx_path),
+                      {"ok (python-docx)", "skipped (library not installed)"})
 
     def test_load_profile_is_guid_based(self):
         profile = self.folder / "labels.json"
@@ -416,7 +582,7 @@ class HelperTests(Base):
         with self.assertRaisesRegex(relabel.RelabelError, "invalid LabelId"):
             relabel.load_profile(relabel.HERE / "labels.example.json")
 
-    def test_report_contains_no_cell_content(self):
+    def test_report_is_written_as_json(self):
         report = self.relabel()
         path = relabel.write_report(report, self.folder / "reports")
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["output_sha256"], report["output_sha256"])
@@ -425,36 +591,77 @@ class HelperTests(Base):
 class MainTests(Base):
     def setUp(self):
         super().setUp()
-        patcher = patch.object(relabel, "setup_logging", return_value=self.folder)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = patch.object(relabel, "require_windows")
-        patcher.start()
+        for name in ("setup_logging", "require_windows"):
+            patcher = patch.object(relabel, name, return_value=self.folder)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(relabel, "write_report", return_value=self.folder / "r.json")
+        self.write_report = patcher.start()
         self.addCleanup(patcher.stop)
 
+    def fake_report(self, source, *args, **kwargs):
+        return {"label_after": asdict(PUBLIC), "output_container": "zip",
+                "output": str(source.with_name(f"{source.stem}_Public{source.suffix}"))}
+
     def test_legacy_inspect_flag(self):
-        with patch.object(relabel, "inspect", return_value={"label": None, "container": "ole"}) as run:
+        with patch.object(relabel, "inspect", return_value={"path": "x", "type": "Excel", "label": None,
+                                                            "label_readable": True, "container": "ole"}) as run:
             self.assertEqual(relabel.main(["--inspect", str(self.source)]), 0)
         run.assert_called_once()
 
     def test_relabel_command(self):
-        report = {"label_after": asdict(PUBLIC), "output_container": "zip", "output": str(self.output)}
         with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
-                patch.object(relabel, "relabel", return_value=report) as run, \
-                patch.object(relabel, "write_report", return_value=self.folder / "r.json"):
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
             code = relabel.main(["relabel", str(self.source), "--justification", "Approved"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.args[3], "Approved")
 
+    def test_folder_with_pdf_returns_manual_exit_code(self):
+        (self.folder / "Scan.pdf").write_bytes(PDF_PURVIEW)
+        with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report):
+            code = relabel.main(["relabel", str(self.folder), "--justification", "Approved"])
+        self.assertEqual(code, 2)
+        results = self.write_report.call_args.args[0]["results"]
+        self.assertEqual(sorted(r["status"] for r in results), ["manual", "ok"])
+
+    def test_pdf_only_relabel_needs_no_config(self):
+        pdf = self.folder / "Scan.pdf"
+        pdf.write_bytes(PDF_PLAIN)
+        with patch.object(relabel, "load_profile", side_effect=AssertionError("not needed")):
+            self.assertEqual(relabel.main(["relabel", str(pdf)]), 2)
+
+    def test_inspect_pdf_and_office_together(self):
+        pdf = self.folder / "Scan.pdf"
+        pdf.write_bytes(PDF_PASSWORD)
+        office_report = {"path": str(self.source), "type": "Excel", "label": asdict(RESTRICTED),
+                         "label_readable": True, "container": "ole"}
+        real_inspect = relabel.inspect
+
+        def fake_inspect(path, **kwargs):
+            return real_inspect(path) if path.suffix == ".pdf" else office_report
+        with patch.object(relabel, "inspect", side_effect=fake_inspect):
+            self.assertEqual(relabel.main(["inspect", str(self.source), str(pdf)]), 0)
+
     def test_run_config_used_without_arguments(self):
-        config = dict(relabel.RUN_CONFIG, mode="inspect", path=str(self.source))
+        config = dict(relabel.RUN_CONFIG, mode="inspect", paths=[str(self.source)])
         with patch.dict(relabel.RUN_CONFIG, config), \
-                patch.object(relabel, "inspect", return_value={"label": asdict(RESTRICTED), "container": "ole"}):
+                patch.object(relabel, "inspect", return_value={"path": "x", "type": "Excel",
+                                                               "label": asdict(RESTRICTED),
+                                                               "label_readable": True, "container": "ole"}):
             self.assertEqual(relabel.main([]), 0)
 
     def test_failure_returns_1(self):
         with patch.object(relabel, "load_profile", side_effect=relabel.RelabelError("bad config")):
             self.assertEqual(relabel.main(["relabel", str(self.source), "--justification", "x"]), 1)
+
+    def test_bad_path_returns_1_but_processes_others(self):
+        with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            code = relabel.main(["relabel", str(self.source), str(self.folder / "nope.docx"),
+                                 "--justification", "x"])
+        self.assertEqual(code, 1)
+        run.assert_called_once()
 
 
 if __name__ == "__main__":

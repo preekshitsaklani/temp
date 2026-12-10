@@ -1,20 +1,26 @@
-"""Save a verified AMEX Public copy of an AMEX Restricted workbook using desktop Excel.
+"""Save verified AMEX Public copies of AMEX Restricted Excel and Word files.
 
-The label change is made by Excel itself, through the documented Office object model
-(Workbook.SensitivityLabel -> GetLabel / CreateLabelInfo / SetLabel), under the
-Office identity that is signed in to Excel. Excel and Microsoft Purview enforce the
-label policy: downgrade justification, usage rights and encryption. Nothing in this
-script edits workbook XML, removes encryption itself or works around a policy.
+Excel and Word make the label change themselves, through the documented Office
+object model (Workbook/Document.SensitivityLabel -> GetLabel / CreateLabelInfo /
+SetLabel), under the Office identity signed in on this PC. Excel, Word and
+Microsoft Purview enforce the label policy: downgrade justification, usage rights
+and encryption. Nothing in this script edits file XML, removes encryption itself or
+works around a policy.
 
-The source workbook is never opened for writing. A staging copy is relabeled in a
-dedicated hidden Excel instance, verified, and then published as
+PDF files can be inspected (read-only: is the file protected?) but not relabeled:
+Microsoft provides no Office COM or Python API to change an existing PDF's label.
+See PDF_GUIDANCE below and the README for the supported ways.
+
+Source files are never opened for writing. A staging copy is relabeled in a
+dedicated hidden Excel or Word instance, verified, and published as
 <name>_Public<ext>.
 
 Run it from an IDE with the Run button (fill in RUN_CONFIG below or answer the
 prompts), or from any Python console:
 
-    python relabel.py inspect "C:\\Work\\Book.xlsx"
-    python relabel.py relabel "C:\\Work\\Book.xlsx" --justification "Approved by ..."
+    python relabel.py inspect "C:\\Work\\Book.xlsx" "C:\\Work\\Letter.docx" "C:\\Work\\Scan.pdf"
+    python relabel.py inspect "C:\\Work\\Folder"
+    python relabel.py relabel "C:\\Work\\Folder" --justification "Approved by ..."
 """
 
 from __future__ import annotations
@@ -43,19 +49,23 @@ import uuid
 # ---------------------------------------------------------------------------
 RUN_CONFIG = {
     "mode": "",                    # "inspect" or "relabel"
-    "path": "",                    # r"C:\Work\Your Restricted Workbook.xlsx"
+    "paths": [],                   # Files and/or folders, e.g. [r"C:\Work\Book.xlsx", r"C:\Work\Docs"]
+    "recursive": False,            # Include subfolders of the folders above
     "justification": "",           # Shown in the Purview audit log for the downgrade
-    "output_dir": "",              # Empty: next to the source workbook
-    "timeout_seconds": 300,
+    "output_dir": "",              # Empty: next to each source file
+    "timeout_seconds": 300,        # Per file
     "allow_encrypted_output": False,
 }
 
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.1.0"
 HERE = Path(__file__).resolve().parent
 PROFILE = HERE / "labels.json"
 LOG_DIR = HERE / "logs"
-FORMATS = {".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm"}
-OPENPYXL_FORMATS = {".xlsx", ".xlsm", ".xltx", ".xltm"}
+EXCEL_FORMATS = frozenset({".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm"})
+WORD_FORMATS = frozenset({".docx", ".docm", ".dotx", ".dotm"})
+PDF_FORMATS = frozenset({".pdf"})
+FORMATS = EXCEL_FORMATS | WORD_FORMATS | PDF_FORMATS
+LEGACY_FORMATS = {".xls": ".xlsx", ".xlt": ".xltx", ".doc": ".docx", ".dot": ".dotx"}
 DEFAULT_TIMEOUT_SECONDS = 300
 LABEL_CONFIRM_SECONDS = 30
 QUIT_WAIT_SECONDS = 30
@@ -65,7 +75,22 @@ MSO_ASSIGNMENT_METHOD_PRIVILEGED = 1   # The label was chosen by the user (not b
 MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
 
 ZIP_MAGIC = b"PK\x03\x04"                          # Unencrypted Office Open XML package
-OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"    # Compound file: encrypted (RMS/password) OOXML
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"    # Compound file: encrypted (RMS/password) Office file
+PDF_MAGIC = b"%PDF-"
+PDF_IRM_MARKER = b"MicrosoftIRMServices"           # Security handler of Purview/RMS-protected PDFs
+PDF_ENCRYPT_MARKER = b"/Encrypt"
+
+PDF_GUIDANCE = (
+    "This tool cannot change a PDF's sensitivity label: Microsoft provides no Office COM or Python API "
+    "for labels on an existing PDF, and editing the PDF directly would bypass Purview. Supported ways:\n"
+    "  1. File Explorer: if IT installed the Microsoft Purview Information Protection client, right-click "
+    "the PDF(s) and use its sensitivity labeling option (several PDFs can be selected at once).\n"
+    "  2. SharePoint/OneDrive in the browser, if your tenant enabled PDF labeling: open the PDF and use "
+    "Sensitivity.\n"
+    "  3. If the PDF was created from a Word or Excel file: relabel that file with this tool, then save "
+    "it as PDF in Office (File > Save As > PDF). Microsoft documents that the PDF inherits the label.\n"
+    "Afterwards, run 'inspect' on the PDF to confirm it is no longer protected."
+)
 
 log = logging.getLogger("relabel")
 
@@ -74,28 +99,31 @@ class RelabelError(Exception):
     """An expected failure with a message meant for the user."""
 
 
-class ExcelError(RelabelError):
-    """Excel or Windows reported an error. The message carries the codes."""
+class OfficeError(RelabelError):
+    """Excel, Word or Windows reported an error. The message carries the codes."""
+
+
+ExcelError = OfficeError  # Name used by version 2.0.
 
 
 # ---------------------------------------------------------------------------
 # Error description
 # ---------------------------------------------------------------------------
 HRESULT_HINTS = {
-    0x80070005: "Access denied. Check that your account has rights to this workbook and label.",
-    0x80020006: "Excel does not expose this member. Workbook.SensitivityLabel needs Microsoft 365 Apps "
+    0x80070005: "Access denied. Check that your account has rights to this file and label.",
+    0x80020006: "Office does not expose this member. SensitivityLabel needs Microsoft 365 Apps "
                 "with built-in sensitivity labeling (not the legacy AIP add-in).",
-    0x80020009: "Excel raised an error. See the description.",
+    0x80020009: "Office raised an error. See the description.",
     0x800A03EC: "Excel rejected the operation: the file may be open elsewhere, protected, or blocked by policy.",
-    0x800706BA: "Excel is no longer running: it was stopped after a timeout or it closed unexpectedly.",
-    0x800706BE: "The call to Excel failed: Excel stopped or crashed during the call.",
-    0x80010001: "Excel was busy and rejected the call. A hidden dialog may be waiting for input.",
-    0x80080005: "Windows could not start Excel for automation (server execution failed).",
-    0x80040154: "Excel is not registered for automation on this PC. Repair the Office installation.",
+    0x800706BA: "The Office app is no longer running: it was stopped after a timeout or it closed unexpectedly.",
+    0x800706BE: "The call to the Office app failed: it stopped or crashed during the call.",
+    0x80010001: "The Office app was busy and rejected the call. A hidden dialog may be waiting for input.",
+    0x80080005: "Windows could not start the Office app for automation (server execution failed).",
+    0x80040154: "The Office app is not registered for automation on this PC. Repair the Office installation.",
 }
 WINERROR_HINTS = {
     5: "Access is denied. An endpoint-security or application-control policy may block this operation.",
-    32: "The file is in use by another process. Close it in Excel and retry.",
+    32: "The file is in use by another process. Close it and retry.",
 }
 
 
@@ -193,7 +221,7 @@ class Label:
 
 def warn_if_name_differs(found, configured):
     if found.name and configured.name and found.name.casefold() != configured.name.casefold():
-        log.warning("Label IDs match, but Excel shows the name %r while labels.json says %r. "
+        log.warning("Label IDs match, but Office shows the name %r while labels.json says %r. "
                     "Only the IDs are enforced.", found.name, configured.name)
 
 
@@ -212,7 +240,7 @@ def load_profile(path=None):
     except FileNotFoundError as error:
         raise RelabelError(
             f"Label configuration file is missing: {path}. Copy labels.example.json to labels.json "
-            "and fill in the GUIDs (run 'inspect' on a labeled workbook to read them)."
+            "and fill in the GUIDs (run 'inspect' on a labeled Excel or Word file to read them)."
         ) from error
     except ValueError as error:
         raise RelabelError(f"Label configuration file is not valid JSON: {path}.") from error
@@ -228,31 +256,91 @@ def load_profile(path=None):
 
 
 # ---------------------------------------------------------------------------
-# File helpers (no Excel needed)
+# File helpers (no Office needed)
 # ---------------------------------------------------------------------------
-def workbook_path(value):
+def document_path(value):
     path = Path(str(value).strip().strip('"')).expanduser().resolve()
-    if path.suffix.lower() not in FORMATS or path.name.startswith("~$"):
-        raise RelabelError("Enter an Excel file ending in .xlsx, .xlsm, .xlsb, .xltx, or .xltm.")
+    suffix = path.suffix.lower()
+    if suffix in LEGACY_FORMATS:
+        raise RelabelError(f"{path.name}: legacy {suffix} files can't carry built-in sensitivity labels. "
+                           f"Save it as {LEGACY_FORMATS[suffix]} in Office first.")
+    if suffix not in FORMATS or path.name.startswith("~$"):
+        raise RelabelError(f"{path.name}: supported files are Excel ({', '.join(sorted(EXCEL_FORMATS))}), "
+                           f"Word ({', '.join(sorted(WORD_FORMATS))}) and PDF (inspect only).")
     if not path.is_file():
-        raise RelabelError(f"Workbook does not exist: {path}")
+        raise RelabelError(f"File does not exist: {path}")
     return path
 
 
+workbook_path = document_path  # Name used by version 2.0.
+
+
+def expand_paths(values, recursive=False):
+    """Files are used as given (validation errors are reported per file); folders expand to supported files.
+
+    Returns (paths, errors) where errors maps a given value to its message.
+    """
+    paths, errors = [], {}
+    for value in values:
+        raw = Path(str(value).strip().strip('"')).expanduser()
+        if raw.is_dir():
+            pattern = "**/*" if recursive else "*"
+            found = sorted(
+                p.resolve() for p in raw.glob(pattern)
+                if p.is_file() and p.suffix.lower() in FORMATS and not p.name.startswith("~$")
+                and not p.stem.endswith("_Public")  # Skip outputs of earlier runs.
+            )
+            if not found:
+                errors[str(value)] = f"No Excel, Word or PDF files in folder: {raw.resolve()}"
+            paths.extend(found)
+            continue
+        try:
+            paths.append(document_path(value))
+        except RelabelError as error:
+            errors[str(value)] = str(error)
+    unique = list(dict.fromkeys(paths))
+    return unique, errors
+
+
 def file_container(path):
-    """'zip' = unencrypted OOXML package, 'ole' = encrypted container (RMS or password), else 'unknown'."""
+    """Protection state from the file's first bytes (and, for PDFs, a read-only scan).
+
+    'zip'  Office file, not encrypted         'ole' Office file in an encrypted container
+    'pdf'  PDF, not encrypted                 'pdf-protected' PDF protected by Purview/RMS
+    'pdf-encrypted' PDF with other encryption (e.g. a password)      'unknown'
+    """
     with open(path, "rb") as handle:
         head = handle.read(8)
     if head.startswith(ZIP_MAGIC):
         return "zip"
     if head == OLE_MAGIC:
         return "ole"
+    if head.startswith(PDF_MAGIC):
+        return pdf_protection(path)
     return "unknown"
 
 
+def pdf_protection(path, chunk_size=1024 * 1024):
+    """Look for the protection markers in the raw PDF bytes. Nothing is decrypted or changed."""
+    overlap = max(len(PDF_IRM_MARKER), len(PDF_ENCRYPT_MARKER)) - 1
+    encrypted = False
+    tail = b""
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk_size), b""):
+            window = tail + block
+            if PDF_IRM_MARKER in window:
+                return "pdf-protected"
+            encrypted = encrypted or PDF_ENCRYPT_MARKER in window
+            tail = window[-overlap:]
+    return "pdf-encrypted" if encrypted else "pdf"
+
+
 CONTAINER_TEXT = {
-    "zip": "not encrypted (openpyxl and pandas can read it)",
-    "ole": "encrypted container (Rights Management or password); openpyxl and pandas cannot read it",
+    "zip": "not encrypted (Python libraries such as openpyxl and python-docx can read it)",
+    "ole": "encrypted container (Rights Management or password); Python libraries cannot read it",
+    "pdf": "PDF, not encrypted (PDF libraries can read it)",
+    "pdf-protected": "PDF protected by Microsoft Purview / Rights Management; PDF libraries cannot read it",
+    "pdf-encrypted": "PDF with encryption (for example a password); PDF libraries may not read it",
     "unknown": "unrecognized file format",
 }
 
@@ -286,25 +374,147 @@ def publish(staging_file, destination):
         raise RelabelError("The published copy does not match the verified file. Nothing was published.")
 
 
-def check_openpyxl_can_read(path):
+def check_python_can_read(path):
     """Optional proof that the downstream masking app can open the output."""
-    if Path(path).suffix.lower() not in OPENPYXL_FORMATS:
-        return "skipped (format not supported by openpyxl)"
+    suffix = Path(path).suffix.lower()
     try:
-        import openpyxl
+        if suffix in {".xlsx", ".xlsm", ".xltx", ".xltm"}:
+            import openpyxl
+            book = openpyxl.load_workbook(path, read_only=True)
+            book.close()
+            return "ok (openpyxl)"
+        if suffix == ".docx":
+            import docx
+            docx.Document(str(path))
+            return "ok (python-docx)"
     except ImportError:
-        return "skipped (openpyxl not installed)"
-    try:
-        book = openpyxl.load_workbook(path, read_only=True)
-        book.close()
-        return "ok"
+        return "skipped (library not installed)"
     except Exception as error:  # Report only; the label result is still valid.
-        log.warning("openpyxl could not open the output: %s", describe_exception(error))
+        log.warning("A Python library could not open the output: %s", describe_exception(error))
         return f"failed: {type(error).__name__}"
+    return "skipped (no check for this format)"
 
 
 # ---------------------------------------------------------------------------
-# Excel automation backend (pywin32). Isolated so tests can supply a fake.
+# Office applications. Both share Office's SensitivityLabel object.
+# ---------------------------------------------------------------------------
+class ExcelApp:
+    name = "Excel"
+    progid = "Excel.Application"
+    formats = EXCEL_FORMATS
+
+    def documents(self, app):
+        return app.Workbooks
+
+    def configure(self, app):
+        app.Visible = False
+        app.DisplayAlerts = False
+        app.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE  # No macros run.
+        _set_optional(app, (("ScreenUpdating", False), ("EnableEvents", False), ("AskToUpdateLinks", False)))
+
+    def process_id(self, app, backend):
+        return backend.pid_from_hwnd(app.Hwnd)
+
+    def open(self, app, path, read_only, missing):
+        return app.Workbooks.Open(
+            str(path),    # Filename
+            0,            # UpdateLinks: never
+            read_only,    # ReadOnly
+            missing,      # Format
+            "",           # Password: fail instead of prompting
+            "",           # WriteResPassword
+            True,         # IgnoreReadOnlyRecommended
+            missing,      # Origin
+            missing,      # Delimiter
+            True,         # Editable (open templates as templates)
+        )
+
+    def close(self, document):
+        document.Close(False)
+
+    def quit(self, app):
+        app.Quit()
+
+
+class WordApp:
+    name = "Word"
+    progid = "Word.Application"
+    formats = WORD_FORMATS
+    WINDOW_CLASS = "OpusApp"   # Word's main window class
+    ALERTS_NONE = 0            # wdAlertsNone
+    DO_NOT_SAVE = 0            # wdDoNotSaveChanges
+
+    def documents(self, app):
+        return app.Documents
+
+    def configure(self, app):
+        app.Visible = False
+        app.DisplayAlerts = self.ALERTS_NONE
+        app.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE  # No macros run.
+        _set_optional(app, (("ScreenUpdating", False),))
+        try:
+            app.Options.UpdateLinksAtOpen = False
+            app.Options.ConfirmConversions = False
+        except Exception as error:
+            log.debug("Could not set Word options: %s", describe_exception(error))
+
+    def process_id(self, app, backend):
+        # Word's Application has no Hwnd: give the hidden window a unique caption and look it up.
+        caption = f"amex-relabel-{uuid.uuid4().hex}"
+        app.Caption = caption
+        return backend.pid_from_window(self.WINDOW_CLASS, caption)
+
+    def open(self, app, path, read_only, missing):
+        return app.Documents.Open(
+            str(path),    # FileName
+            False,        # ConfirmConversions
+            read_only,    # ReadOnly
+            False,        # AddToRecentFiles
+            "",           # PasswordDocument: fail instead of prompting
+            "",           # PasswordTemplate
+            False,        # Revert
+            "",           # WritePasswordDocument
+            "",           # WritePasswordTemplate
+            0,            # Format: wdOpenFormatAuto
+            missing,      # Encoding
+            False,        # Visible
+            False,        # OpenAndRepair
+            missing,      # DocumentDirection
+            True,         # NoEncodingDialog
+        )
+
+    def close(self, document):
+        document.Close(self.DO_NOT_SAVE)
+
+    def quit(self, app):
+        app.Quit(self.DO_NOT_SAVE)
+
+
+EXCEL = ExcelApp()
+WORD = WordApp()
+
+
+def office_app_for(path):
+    suffix = Path(path).suffix.lower()
+    if suffix in EXCEL_FORMATS:
+        return EXCEL
+    if suffix in WORD_FORMATS:
+        return WORD
+    if suffix in PDF_FORMATS:
+        raise RelabelError(PDF_GUIDANCE)
+    raise RelabelError(f"Unsupported file type: {Path(path).name}")
+
+
+def _set_optional(app, settings):
+    for name, value in settings:
+        try:
+            setattr(app, name, value)
+        except Exception as error:
+            log.debug("Could not set %s: %s", name, describe_exception(error))
+
+
+# ---------------------------------------------------------------------------
+# Automation backend (pywin32). Isolated so tests can supply a fake.
 # ---------------------------------------------------------------------------
 class Win32Backend:
     """Only the pywin32 calls this tool needs: no job objects, no process enumeration."""
@@ -315,6 +525,7 @@ class Win32Backend:
             import win32api
             import win32con
             import win32event
+            import win32gui
             import win32process
             from win32com.client import DispatchEx
         except ImportError as error:
@@ -326,6 +537,7 @@ class Win32Backend:
         self._win32api = win32api
         self._win32con = win32con
         self._win32event = win32event
+        self._win32gui = win32gui
         self._win32process = win32process
         self._dispatch_ex = DispatchEx
         self.missing = pythoncom.Missing
@@ -336,11 +548,22 @@ class Win32Backend:
     def uninitialize(self):
         self._pythoncom.CoUninitialize()
 
-    def start_excel(self):
-        return self._dispatch_ex("Excel.Application")
+    def start(self, progid):
+        return self._dispatch_ex(progid)
 
-    def process_id(self, excel):
-        return self._win32process.GetWindowThreadProcessId(excel.Hwnd)[1]
+    def pid_from_hwnd(self, hwnd):
+        return self._win32process.GetWindowThreadProcessId(hwnd)[1]
+
+    def pid_from_window(self, window_class, caption, attempts=20):
+        for _ in range(attempts):
+            try:
+                hwnd = self._win32gui.FindWindow(window_class, caption)
+            except Exception:
+                hwnd = 0
+            if hwnd:
+                return self.pid_from_hwnd(hwnd)
+            time.sleep(0.1)
+        return None
 
     def pump(self):
         self._pythoncom.PumpWaitingMessages()
@@ -364,130 +587,126 @@ class Win32Backend:
             handle.Close()
 
 
-def configure_excel(excel):
-    excel.Visible = False
-    excel.DisplayAlerts = False
-    excel.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE  # No macros run.
-    for name, value in (("ScreenUpdating", False), ("EnableEvents", False), ("AskToUpdateLinks", False)):
-        try:
-            setattr(excel, name, value)
-        except Exception as error:
-            log.debug("Could not set Excel.%s: %s", name, describe_exception(error))
-
-
-def close_quietly(book):
+def close_quietly(office_app, document):
     """Close without saving. A failure here must not hide the original error."""
-    if book is None:
+    if document is None:
         return
     try:
-        book.Close(False)
+        office_app.close(document)
     except Exception as error:
-        log.warning("Excel could not close a workbook cleanly: %s", describe_exception(error))
+        log.warning("%s could not close a file cleanly: %s", office_app.name, describe_exception(error))
 
 
-def run_in_excel(task, timeout=DEFAULT_TIMEOUT_SECONDS, backend_factory=Win32Backend):
-    """Run task(excel, backend) in a dedicated STA thread with a dedicated hidden Excel.
+def run_in_office(task, office_app=EXCEL, timeout=DEFAULT_TIMEOUT_SECONDS, backend_factory=Win32Backend):
+    """Run task(app, backend) in a dedicated STA thread with a dedicated hidden Excel or Word.
 
     If the task does not finish in time (for example, a hidden dialog), only the
-    Excel process this function started is stopped.
+    Office process this function started is stopped.
     """
     backend = backend_factory()
     state = {"pid": None, "result": None, "error": None, "traceback": None}
 
     def worker():
-        excel = None
+        app = None
         dedicated = False
         backend.initialize()
         try:
-            excel = backend.start_excel()
-            if excel.Workbooks.Count != 0 or excel.Visible:
+            app = backend.start(office_app.progid)
+            if office_app.documents(app).Count != 0 or app.Visible:
                 raise RelabelError(
-                    "Automation connected to an Excel window that is already in use. "
-                    "Close all Excel windows and retry."
+                    f"Automation connected to a {office_app.name} window that is already in use. "
+                    f"Close all {office_app.name} windows and retry."
                 )
             dedicated = True
-            state["pid"] = backend.process_id(excel)
-            log.debug("Started background Excel, PID %s.", state["pid"])
-            configure_excel(excel)
-            state["result"] = task(excel, backend)
+            try:
+                state["pid"] = office_app.process_id(app, backend)
+            except Exception as error:
+                log.debug("Could not read the %s process ID: %s", office_app.name, describe_exception(error))
+            if state["pid"]:
+                log.debug("Started background %s, PID %s.", office_app.name, state["pid"])
+            else:
+                log.warning("Could not identify the background %s process; a timeout cannot stop it.",
+                            office_app.name)
+            office_app.configure(app)
+            state["result"] = task(app, backend)
         except BaseException as error:
             state["traceback"] = traceback.format_exc()
             state["error"] = error
             _clear_tracebacks(error)
         finally:
-            if excel is not None and dedicated:
+            if app is not None and dedicated:
                 try:
-                    for index in range(excel.Workbooks.Count, 0, -1):
-                        close_quietly(excel.Workbooks(index))
-                    excel.Quit()
+                    documents = office_app.documents(app)
+                    for index in range(documents.Count, 0, -1):
+                        close_quietly(office_app, documents(index))
+                    documents = None
+                    office_app.quit(app)
                 except Exception as error:
-                    log.warning("Excel did not quit cleanly: %s", describe_exception(error))
-            excel = None
+                    log.warning("%s did not quit cleanly: %s", office_app.name, describe_exception(error))
+            app = None
             gc.collect()  # Release COM references on this thread before CoUninitialize.
             backend.uninitialize()
 
-    thread = threading.Thread(target=worker, name="excel-sta", daemon=True)
+    thread = threading.Thread(target=worker, name=f"{office_app.name.lower()}-sta", daemon=True)
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
         pid = state["pid"]
         if pid:
-            log.error("Excel did not finish within %s seconds. Stopping background Excel (PID %s).", timeout, pid)
+            log.error("%s did not finish within %s seconds. Stopping background %s (PID %s).",
+                      office_app.name, timeout, office_app.name, pid)
             try:
                 backend.terminate(pid)
             except Exception as error:
-                log.error("Could not stop background Excel: %s", describe_exception(error))
+                log.error("Could not stop background %s: %s", office_app.name, describe_exception(error))
         thread.join(TERMINATE_JOIN_SECONDS)
+        stopped = "its background instance was stopped" if pid else \
+            f"close the hidden {office_app.name} process in Task Manager if it is still running"
         raise RelabelError(
-            f"Excel did not finish within {timeout} seconds, so its background instance was stopped. "
-            "Open the workbook in desktop Excel to check for sign-in, permission or label prompts."
+            f"{office_app.name} did not finish within {timeout} seconds, so {stopped}. "
+            f"Open the file in desktop {office_app.name} to check for sign-in, permission or label prompts."
         )
     error = state["error"]
     if error is not None:
-        log.debug("Excel thread traceback:\n%s", state["traceback"])
+        log.debug("%s thread traceback:\n%s", office_app.name, state["traceback"])
         if isinstance(error, RelabelError):
             raise error
-        log.error("Unexpected error in the Excel thread:\n%s", state["traceback"])
-        raise ExcelError(describe_exception(error))
+        log.error("Unexpected error in the %s thread:\n%s", office_app.name, state["traceback"])
+        raise OfficeError(describe_exception(error))
     pid = state["pid"]
     if pid and not backend.wait_for_exit(pid, QUIT_WAIT_SECONDS):
-        log.warning("Background Excel (PID %s) is still running %s seconds after Quit.", pid, QUIT_WAIT_SECONDS)
+        log.warning("Background %s (PID %s) is still running %s seconds after Quit.",
+                    office_app.name, pid, QUIT_WAIT_SECONDS)
     return state["result"]
 
 
+def run_in_excel(task, timeout=DEFAULT_TIMEOUT_SECONDS, backend_factory=Win32Backend):
+    """Version 2.0 entry point, kept for compatibility."""
+    return run_in_office(task, EXCEL, timeout, backend_factory)
+
+
 # ---------------------------------------------------------------------------
-# Excel operations (run inside the Excel thread)
+# Office operations (run inside the Office thread)
 # ---------------------------------------------------------------------------
-def open_workbook(excel, path, read_only, missing):
+def open_document(office_app, app, path, read_only, missing):
     try:
-        return excel.Workbooks.Open(
-            str(path),    # Filename
-            0,            # UpdateLinks: never
-            read_only,    # ReadOnly
-            missing,      # Format
-            "",           # Password: fail instead of prompting
-            "",           # WriteResPassword
-            True,         # IgnoreReadOnlyRecommended
-            missing,      # Origin
-            missing,      # Delimiter
-            True,         # Editable (open templates as templates)
-        )
+        return office_app.open(app, path, read_only, missing)
     except Exception as error:
-        raise ExcelError(
-            "Excel could not open the workbook. Check that your signed-in Office account can open it "
-            f"in desktop Excel. {describe_exception(error)}"
+        raise OfficeError(
+            f"{office_app.name} could not open the file. Check that your signed-in Office account can open "
+            f"it in desktop {office_app.name}. {describe_exception(error)}"
         ) from error
 
 
-def read_label(book, context, required=True):
+def read_label(document, context, required=True):
     try:
-        info = book.SensitivityLabel.GetLabel()
+        info = document.SensitivityLabel.GetLabel()
     except Exception as error:
-        raise ExcelError(f"Excel could not read the sensitivity label. {describe_exception(error)}") from error
+        raise OfficeError(f"Office could not read the sensitivity label. {describe_exception(error)}") from error
     label_id = getattr(info, "LabelId", None) if info is not None else None
     if info is None or _is_empty_guid(label_id):
         if required:
-            raise RelabelError(f"{context}: the workbook has no sensitivity label.")
+            raise RelabelError(f"{context}: the file has no sensitivity label.")
         return None
     return Label.from_record(
         {"name": getattr(info, "LabelName", None), "label_id": label_id, "site_id": getattr(info, "SiteId", None)},
@@ -495,9 +714,9 @@ def read_label(book, context, required=True):
     )
 
 
-def apply_label(book, target, justification):
+def apply_label(document, target, justification):
     try:
-        sensitivity = book.SensitivityLabel
+        sensitivity = document.SensitivityLabel
         info = sensitivity.CreateLabelInfo()
         info.AssignmentMethod = MSO_ASSIGNMENT_METHOD_PRIVILEGED
         info.IsEnabled = True
@@ -507,88 +726,96 @@ def apply_label(book, target, justification):
         info.Justification = justification
         sensitivity.SetLabel(info, info)  # Context is returned with the LabelChanged event.
     except Exception as error:
-        raise ExcelError(
-            "Excel did not accept the Public label. Your Purview label policy, your usage rights, or "
+        raise OfficeError(
+            "Office did not accept the Public label. Your Purview label policy, your usage rights, or "
             f"the label's publication to your account may not allow this change. {describe_exception(error)}"
         ) from error
 
 
-def wait_for_label(book, expected, pump, seconds):
+def wait_for_label(document, expected, pump, seconds):
     deadline = time.monotonic() + seconds
     while True:
-        current = read_label(book, "The label after the change request", required=False)
+        current = read_label(document, "The label after the change request", required=False)
         if current is not None and current.matches(expected):
             return current
         if time.monotonic() >= deadline:
             shown = current.describe() if current else "no label"
-            raise RelabelError(f"Excel did not confirm the Public label within {seconds} seconds (it reports {shown}).")
+            raise RelabelError(f"Office did not confirm the Public label within {seconds} seconds (it reports {shown}).")
         pump()
         time.sleep(0.25)
 
 
-def inspect_task(path):
-    def task(excel, backend):
-        book = open_workbook(excel, path, True, backend.missing)
+def inspect_task(office_app, path):
+    def task(app, backend):
+        document = open_document(office_app, app, path, True, backend.missing)
         try:
-            label = read_label(book, "The workbook's sensitivity label", required=False)
+            label = read_label(document, "The file's sensitivity label", required=False)
         finally:
-            close_quietly(book)
-            book = None
+            close_quietly(office_app, document)
+            document = None
         return {"label": asdict(label) if label else None}
     return task
 
 
-def relabel_task(staging_file, restricted, public, justification):
-    def task(excel, backend):
-        book = open_workbook(excel, staging_file, False, backend.missing)
+def relabel_task(office_app, staging_file, restricted, public, justification):
+    def task(app, backend):
+        document = open_document(office_app, app, staging_file, False, backend.missing)
         try:
-            if book.ReadOnly:
-                raise RelabelError("Excel opened the staging copy read-only. Check your permissions for this workbook.")
-            before = read_label(book, "The source workbook's sensitivity label")
+            if document.ReadOnly:
+                raise RelabelError(f"{office_app.name} opened the staging copy read-only. "
+                                   "Check your permissions for this file.")
+            before = read_label(document, "The source file's sensitivity label")
             if before.matches(public):
-                raise RelabelError("The workbook already has the Public label. Nothing to do.")
+                raise RelabelError("The file already has the Public label. Nothing to do.")
             if not before.matches(restricted):
                 raise RelabelError(
-                    f"Expected the configured Restricted label, but Excel reports {before.describe()}. "
+                    f"Expected the configured Restricted label, but {office_app.name} reports {before.describe()}. "
                     "Check labels.json or run 'inspect'."
                 )
             warn_if_name_differs(before, restricted)
-            log.info("Requesting label change in Excel: %s -> %s", before.describe(), public.describe())
-            apply_label(book, public, justification)
-            wait_for_label(book, public, backend.pump, LABEL_CONFIRM_SECONDS)
-            book.Save()
-            if not book.Saved:
-                raise RelabelError("Excel did not confirm that the workbook was saved.")
+            log.info("Requesting label change in %s: %s -> %s", office_app.name, before.describe(), public.describe())
+            apply_label(document, public, justification)
+            wait_for_label(document, public, backend.pump, LABEL_CONFIRM_SECONDS)
+            document.Save()
+            if not document.Saved:
+                raise RelabelError(f"{office_app.name} did not confirm that the file was saved.")
         finally:
-            close_quietly(book)
-            book = None
+            close_quietly(office_app, document)
+            document = None
 
-        book = open_workbook(excel, staging_file, True, backend.missing)
+        document = open_document(office_app, app, staging_file, True, backend.missing)
         try:
-            after = read_label(book, "The reopened copy's sensitivity label")
+            after = read_label(document, "The reopened copy's sensitivity label")
         finally:
-            close_quietly(book)
-            book = None
+            close_quietly(office_app, document)
+            document = None
         if not after.matches(public):
-            raise RelabelError(f"After saving and reopening, Excel reports {after.describe()}, not the Public label.")
+            raise RelabelError(f"After saving and reopening, {office_app.name} reports {after.describe()}, "
+                               "not the Public label.")
         warn_if_name_differs(after, public)
         return {"before": asdict(before), "after": asdict(after)}
     return task
 
 
 # ---------------------------------------------------------------------------
-# Pipeline
+# Pipeline (one file)
 # ---------------------------------------------------------------------------
-def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_excel=run_in_excel):
+def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
     container = file_container(source)
-    result = run_excel(inspect_task(str(source)), timeout)
-    label = Label.from_record(result["label"], "The workbook's label") if result.get("label") else None
-    return {"path": str(source), "label": asdict(label) if label else None, "container": container}
+    if source.suffix.lower() in PDF_FORMATS:
+        return {"path": str(source), "type": "PDF", "label": None, "label_readable": False,
+                "container": container}
+    office_app = office_app_for(source)
+    result = run_office(inspect_task(office_app, str(source)), office_app, timeout)
+    label = Label.from_record(result["label"], "The file's label") if result.get("label") else None
+    return {"path": str(source), "type": office_app.name, "label": asdict(label) if label else None,
+            "label_readable": True, "container": container}
 
 
 def relabel(source, restricted, public, justification, *, output_dir=None, staging_dir=None,
-            timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_excel=run_in_excel):
+            timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_office=run_in_office):
     """Relabel a staging copy, verify it, and publish <stem>_Public<ext>. Returns an audit report."""
+    office_app = office_app_for(source)  # Raises with guidance for PDFs.
     justification = (justification or "").strip()
     if not justification:
         raise RelabelError("Enter the justification for the label change.")
@@ -609,7 +836,8 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     try:
         shutil.copy2(source, staging_file)
         log.info("Staging copy: %s", staging_file)
-        result = run_excel(relabel_task(str(staging_file), restricted, public, justification), timeout)
+        task = relabel_task(office_app, str(staging_file), restricted, public, justification)
+        result = run_office(task, office_app, timeout)
         before = Label.from_record(result.get("before"), "The label before the change")
         after = Label.from_record(result.get("after"), "The saved copy's label")
         if not after.matches(public) or not staging_file.is_file():
@@ -618,16 +846,16 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
         output_container = file_container(staging_file)
         if output_container != "zip":
             message = (
-                f"Excel applied the Public label, but the saved file is still an {CONTAINER_TEXT[output_container]}. "
-                "Either the Public label applies encryption, or your account lacks the right to remove "
-                "encryption (Full Control/OWNER). Ask your Purview administrator."
+                f"{office_app.name} applied the Public label, but the saved file is still an "
+                f"{CONTAINER_TEXT[output_container]}. Either the Public label applies encryption, or your "
+                "account lacks the right to remove encryption (Full Control/OWNER). Ask your Purview administrator."
             )
             if not allow_encrypted_output:
                 raise RelabelError(message + " Nothing was published.")
             log.warning(message)
             readable = "skipped (file is encrypted)"
         else:
-            readable = check_openpyxl_can_read(staging_file)
+            readable = check_python_can_read(staging_file)
 
         publish(staging_file, destination)
         log.info("Published: %s", destination)
@@ -638,12 +866,13 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
             log.error("Could not delete the staging copy %s: %s", staging_file, error)
         source_changed = sha256(source) != source_hash
         if source_changed:
-            log.critical("The source workbook changed during processing: %s", source)
+            log.critical("The source file changed during processing: %s", source)
 
     if source_changed:
-        raise RelabelError(f"The source workbook changed during processing: {source}. Review it before use.")
+        raise RelabelError(f"The source file changed during processing: {source}. Review it before use.")
     return {
         "tool_version": TOOL_VERSION,
+        "app": office_app.name,
         "started_utc": started.isoformat(),
         "finished_utc": datetime.now(timezone.utc).isoformat(),
         "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
@@ -654,11 +883,36 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
         "output": str(destination),
         "output_sha256": sha256(destination),
         "output_container": output_container,
-        "openpyxl_check": readable,
+        "python_read_check": readable,
         "label_before": asdict(before),
         "label_after": asdict(after),
         "justification": justification,
     }
+
+
+# ---------------------------------------------------------------------------
+# Pipeline (many files)
+# ---------------------------------------------------------------------------
+def relabel_many(sources, restricted, public, justification, **options):
+    """Relabel each Excel/Word file; PDFs are listed for a manual step. One failure doesn't stop the rest."""
+    results = []
+    for index, source in enumerate(sources, 1):
+        print(f"[{index}/{len(sources)}] {source.name}", flush=True)
+        if source.suffix.lower() in PDF_FORMATS:
+            results.append({"source": str(source), "status": "manual",
+                            "message": "PDF: label must be changed with a supported Purview tool (see below)",
+                            "container": file_container(source)})
+            continue
+        try:
+            report = relabel(source, restricted, public, justification, **options)
+            results.append({"source": str(source), "status": "ok", "report": report})
+        except RelabelError as error:
+            log.error("%s: %s", source.name, error)
+            results.append({"source": str(source), "status": "failed", "message": str(error)})
+        except OSError as error:
+            log.error("%s: %s", source.name, error)
+            results.append({"source": str(source), "status": "failed", "message": f"{type(error).__name__}: {error}"})
+    return results
 
 
 def write_report(report, log_dir=None):
@@ -694,25 +948,25 @@ def setup_logging(log_dir=None, console_level=logging.INFO):
 
 def require_windows():
     if os.name != "nt":
-        raise RelabelError("This tool needs Windows with desktop Excel (Microsoft 365 Apps).")
+        raise RelabelError("Relabeling needs Windows with desktop Excel/Word (Microsoft 365 Apps).")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--debug", action="store_true", help="Show debug messages on the console")
     commands = parser.add_subparsers(dest="mode")
-    inspect_cmd = commands.add_parser("inspect", help="Show a workbook's label and encryption state (read-only)")
-    inspect_cmd.add_argument("path")
-    inspect_cmd.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    relabel_cmd = commands.add_parser("relabel", help="Save a verified Public copy of a Restricted workbook")
-    relabel_cmd.add_argument("path")
+    inspect_cmd = commands.add_parser("inspect", help="Show label and protection state (read-only)")
+    relabel_cmd = commands.add_parser("relabel", help="Save verified Public copies of Restricted files")
+    for command in (inspect_cmd, relabel_cmd):
+        command.add_argument("paths", nargs="+", help="Excel, Word or PDF files, or folders")
+        command.add_argument("--recursive", action="store_true", help="Include subfolders")
+        command.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per file")
     relabel_cmd.add_argument("--justification")
     relabel_cmd.add_argument("--output-dir")
     relabel_cmd.add_argument("--staging-dir")
     relabel_cmd.add_argument("--config", help="Path to labels.json (default: next to this script)")
-    relabel_cmd.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     relabel_cmd.add_argument("--allow-encrypted-output", action="store_true",
                              help="Publish even if the Public copy is still encrypted")
-    parser.add_argument("--debug", action="store_true", help="Show debug messages on the console")
     return parser
 
 
@@ -729,9 +983,15 @@ def _args_from_run_config():
     mode = (RUN_CONFIG.get("mode") or input("Mode (inspect/relabel): ")).strip().lower()
     if mode not in {"inspect", "relabel"}:
         raise RelabelError("Mode must be 'inspect' or 'relabel'.")
+    paths = RUN_CONFIG.get("paths") or RUN_CONFIG.get("path") or []
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    if not paths:
+        paths = [input("File or folder path: ")]
     return argparse.Namespace(
         mode=mode,
-        path=RUN_CONFIG.get("path") or input("Workbook path: "),
+        paths=[str(p) for p in paths],
+        recursive=bool(RUN_CONFIG.get("recursive")),
         justification=RUN_CONFIG.get("justification") or None,
         output_dir=RUN_CONFIG.get("output_dir") or None,
         staging_dir=None,
@@ -742,43 +1002,91 @@ def _args_from_run_config():
     )
 
 
+def _print_inspection(report):
+    print(f"\n{report['path']}")
+    print(f"  Type:       {report['type']}")
+    label = report["label"]
+    if not report["label_readable"]:
+        print("  Label:      not readable here (no supported Python/COM API for PDF labels; "
+              "check it in Edge or with the Purview File Explorer labeler)")
+    elif label:
+        print(f"  Label name: {label['name'] or '(Office did not supply a name)'}")
+        print(f"  Label ID:   {label['label_id']}")
+        print(f"  Tenant ID:  {label['site_id']}")
+    else:
+        print("  Label:      (no sensitivity label)")
+    print(f"  File state: {CONTAINER_TEXT[report['container']]}")
+
+
+def run_inspect(paths, timeout):
+    failures = 0
+    for path in paths:
+        try:
+            if path.suffix.lower() not in PDF_FORMATS:
+                require_windows()
+            _print_inspection(inspect(path, timeout=timeout))
+        except (RelabelError, OSError) as error:
+            failures += 1
+            log.error("%s: %s", path.name, error)
+    return 1 if failures else 0
+
+
+def run_relabel(paths, args):
+    office_files = [p for p in paths if p.suffix.lower() not in PDF_FORMATS]
+    if office_files:
+        require_windows()
+        restricted, public = load_profile(args.config)
+        justification = args.justification or input("Justification for the label change: ")
+        if not justification.strip():
+            raise RelabelError("Enter the justification for the label change.")
+    else:
+        restricted = public = justification = None
+    results = relabel_many(
+        paths, restricted, public, justification,
+        output_dir=args.output_dir, staging_dir=args.staging_dir, timeout=args.timeout,
+        allow_encrypted_output=args.allow_encrypted_output,
+    )
+    report_path = write_report({"tool_version": TOOL_VERSION, "results": results})
+
+    print("\nSummary")
+    for result in results:
+        name = Path(result["source"]).name
+        if result["status"] == "ok":
+            report = result["report"]
+            print(f"  OK      {name} -> {report['output']} "
+                  f"({'not encrypted' if report['output_container'] == 'zip' else 'STILL ENCRYPTED'})")
+        elif result["status"] == "manual":
+            print(f"  MANUAL  {name} ({CONTAINER_TEXT[result['container']]})")
+        else:
+            print(f"  FAILED  {name}: {result['message'].splitlines()[0]}")
+    if any(r["status"] == "manual" for r in results):
+        print("\n" + PDF_GUIDANCE)
+    if any(r["status"] == "ok" for r in results):
+        print("\nReminder: Public copies are unencrypted and still contain PII until your masking app has run.")
+    print(f"\nAudit report: {report_path}")
+    if any(r["status"] == "failed" for r in results):
+        return 1
+    return 2 if any(r["status"] == "manual" for r in results) else 0
+
+
 def main(argv=None):
+    """Exit codes: 0 all done, 1 a failure, 2 no failures but PDFs need a manual step, 130 canceled."""
     argv = sys.argv[1:] if argv is None else list(argv)
     try:
         args = build_parser().parse_args(_legacy_argv(argv)) if argv else None
         setup_logging(console_level=logging.DEBUG if args and args.debug else logging.INFO)
         if args is None or args.mode is None:
             args = _args_from_run_config()
-        require_windows()
-        source = workbook_path(args.path)
+        paths, errors = expand_paths(args.paths, args.recursive)
+        for value, message in errors.items():
+            log.error("%s", message)
+        if not paths:
+            raise RelabelError("No files to process.")
         if args.mode == "inspect":
-            report = inspect(source, timeout=args.timeout)
-            label = report["label"]
-            print(f"Workbook:   {source}")
-            if label:
-                print(f"Label name: {label['name'] or '(Excel did not supply a name)'}")
-                print(f"Label ID:   {label['label_id']}")
-                print(f"Tenant ID:  {label['site_id']}")
-            else:
-                print("Label:      (no sensitivity label)")
-            print(f"File state: {CONTAINER_TEXT[report['container']]}")
-            return 0
-
-        restricted, public = load_profile(args.config)
-        justification = args.justification or input("Justification for the label change: ")
-        print("Relabeling a staging copy in background Excel...", flush=True)
-        report = relabel(
-            source, restricted, public, justification,
-            output_dir=args.output_dir, staging_dir=args.staging_dir, timeout=args.timeout,
-            allow_encrypted_output=args.allow_encrypted_output,
-        )
-        report_path = write_report(report)
-        print(f"Verified label: {Label(**report['label_after']).describe()}")
-        print(f"File state:     {CONTAINER_TEXT[report['output_container']]}")
-        print(f"Saved:          {report['output']}")
-        print(f"Audit report:   {report_path}")
-        print("Reminder: this copy is unencrypted and still contains PII until your masking app has run.")
-        return 0
+            code = run_inspect(paths, args.timeout)
+        else:
+            code = run_relabel(paths, args)
+        return 1 if errors else code
     except (RelabelError, OSError, EOFError) as error:
         log.error("Failed: %s", error or "Input was closed.")
         log.debug("Details:\n%s", traceback.format_exc())
