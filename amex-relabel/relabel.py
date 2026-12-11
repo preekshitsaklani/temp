@@ -9,7 +9,7 @@ works around a policy.
 
 PDF files can be inspected (read-only: is the file protected?) but not relabeled:
 Microsoft provides no Office COM or Python API to change an existing PDF's label.
-See PDF_GUIDANCE below and the README for the supported ways.
+See PDF_GUIDANCE below for the supported ways.
 
 Source files are never opened for writing. A staging copy is relabeled in a
 dedicated hidden Excel or Word instance, verified, and published as

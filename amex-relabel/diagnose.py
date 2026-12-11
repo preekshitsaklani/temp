@@ -132,28 +132,8 @@ word_info = step("Word automation: dedicated hidden Word, version and labeling s
 
 @step("File format and protection (read-only byte check)")
 def file_state(path):
-    import detect
     path = relabel.document_path(path)
-    state = detect.identify(path)
-    problem = detect.mismatch_message(state)
-    return (f"{path}: {state.family}, protection={state.protection} ({state.detail})"
-            + (f"\n    Problem: {problem}" if problem else ""))
-
-
-@step("Masking libraries (optional): PII rules, masking.json, PyMuPDF for PDFs")
-def masking_info():
-    import pii_rules
-    import sanitize
-    rules = sanitize.load_rules()
-    lines = [f"masking.json: {'found' if sanitize.DEFAULT_MASKING_CONFIG.is_file() else 'not found (built-in rules)'}",
-             f"policies: {rules.policies}"]
-    try:
-        import pymupdf
-        lines.append(f"PyMuPDF {pymupdf.__version__} (AGPL-3.0 or commercial license: check before deployment)")
-    except ImportError:
-        lines.append("PyMuPDF not installed: PDF redaction is unavailable (Office files are unaffected)")
-    assert pii_rules.PiiRules().mask_text("a@example.com")[1] == {"EMAIL": 1}
-    return "\n    " + "\n    ".join(lines)
+    return f"{path}: {relabel.CONTAINER_TEXT[relabel.file_container(path)]}"
 
 
 def main(argv=None):
@@ -198,7 +178,6 @@ def main(argv=None):
                 word_file = next((f for f in files if Path(f.strip('"')).suffix.lower() in relabel.WORD_FORMATS), None)
                 excel_info(relabel.EXCEL, excel_file, args.timeout)
                 word_info(relabel.WORD, word_file, args.timeout)
-        masking_info()
         for path in args.file or []:
             file_state(path)
         print("\n=== Summary")

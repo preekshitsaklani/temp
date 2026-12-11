@@ -3,15 +3,9 @@
     python make_synthetic.py                       # writes synthetic_pii.xlsx here
     python make_synthetic.py C:\\Temp\\test.xlsx --rows 500
     python make_synthetic.py C:\\Temp\\test.docx  # Word file (needs python-docx)
-    python make_synthetic.py C:\\Temp\\test.pdf   # unprotected PDF (needs PyMuPDF)
 
 Then open the file in desktop Excel or Word, apply the AMEX Restricted label, and
 save it. That gives you a realistic Restricted test file with no real customer data.
-PII is also placed where masking is easy to miss: notes/comments, headers and
-footers, hyperlinks, defined names, document properties, and (PDF) annotations,
-form fields and metadata.
-For a Purview-protected PDF test file, use File > Save As > PDF on the labeled
-Word file: Office carries the label (and encryption, if the label applies it) into the PDF.
 All values are fictional: reserved 555-01xx phone numbers, example.com emails,
 SSN-format values in the never-issued 9xx range, and public test card numbers.
 """
@@ -114,36 +108,9 @@ def build_docx(path, count=10, seed=7):
     return Path(path)
 
 
-def build_pdf(path, count=10, seed=7):
-    import pymupdf
-
-    data = list(rows(count, seed))
-    document = pymupdf.open()
-    page = document.new_page()
-    y = 72
-    page.insert_text((72, y), "Customer correspondence (FICTIONAL TEST DATA)", fontsize=14)
-    for row in data[:5]:
-        y += 24
-        page.insert_text((72, y), f"{row[1]}  {row[2]}  {row[3]}", fontsize=10)
-        y += 14
-        page.insert_text((72, y), f"SSN {row[4]}  card {row[5]}", fontsize=10)
-    page.add_text_annot((400, 72), f"Reviewer note: call {data[6][3]}")
-    widget = pymupdf.Widget()
-    widget.field_name = "customer_email"
-    widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
-    widget.field_value = data[7][2]
-    widget.rect = pymupdf.Rect(72, 500, 300, 520)
-    page.add_widget(widget)
-    document.set_metadata({"author": "Synthetic Generator", "subject": f"Case owner {data[8][2]}"})
-    document.set_toc([[1, f"Customer {data[9][2]}", 1]])
-    document.save(path)
-    document.close()
-    return Path(path)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("path", nargs="?", default="synthetic_pii.xlsx", help=".xlsx, .docx or .pdf")
+    parser.add_argument("path", nargs="?", default="synthetic_pii.xlsx", help=".xlsx or .docx")
     parser.add_argument("--rows", type=int, default=50)
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args(argv)
@@ -156,12 +123,8 @@ def main(argv=None):
     elif path.suffix.lower() == ".xlsx":
         build(path, args.rows, args.seed)
         app = "Excel"
-    elif path.suffix.lower() == ".pdf":
-        build_pdf(path, args.rows, args.seed)
-        print(f"Wrote {path} (unprotected PDF for the redaction test).")
-        return 0
     else:
-        parser.error("The output must end in .xlsx, .docx or .pdf")
+        parser.error("The output must end in .xlsx or .docx")
     print(f"Wrote {path}. Open it in {app}, apply AMEX Restricted, and save.")
     return 0
 
