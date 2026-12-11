@@ -10,6 +10,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -205,7 +206,7 @@ class Base(unittest.TestCase):
         self.staging = self.folder / "staging"
         self.source = self.folder / f"Synthetic Résumé{self.suffix}"
         self.source.write_bytes(ENCRYPTED_BYTES)
-        self.output = self.folder / f"Synthetic Résumé_Public{self.suffix}"
+        self.output = self.folder / f"Synthetic Résumé_SB{self.suffix}"
         self.office = FakeOffice()
         self.backend = FakeBackend(self.office)
         self.run_office = functools.partial(relabel.run_in_office, backend_factory=lambda: self.backend)
@@ -274,8 +275,8 @@ class RelabelFlowTests(Base):
 
     def test_restricted_to_internal_target(self):
         report = relabel.relabel(self.source, RESTRICTED, INTERNAL, "Approved", staging_dir=self.staging,
-                                 run_office=self.run_office, maskable=[PUBLIC], output_tag="Internal")
-        output = self.folder / f"{self.source.stem}_Internal{self.suffix}"
+                                 run_office=self.run_office, maskable=[PUBLIC])
+        output = self.folder / f"{self.source.stem}_SB{self.suffix}"
         self.assertEqual(report["output"], str(output))
         self.assertEqual(report["label_after"]["label_id"], INTERNAL.label_id)
         self.assertEqual(report["label_after"]["site_id"], RESTRICTED.site_id)
@@ -285,7 +286,7 @@ class RelabelFlowTests(Base):
         self.office.default_label = PUBLIC
         with self.assertRaises(relabel.AlreadyMaskable):
             relabel.relabel(self.source, RESTRICTED, INTERNAL, "Approved", staging_dir=self.staging,
-                            run_office=self.run_office, maskable=[PUBLIC], output_tag="Internal")
+                            run_office=self.run_office, maskable=[PUBLIC])
         self.assert_only_source_left()
 
     def test_unlabeled_file(self):
@@ -445,7 +446,7 @@ class BatchTests(Base):
         self.assertEqual(statuses, [(self.source.name, "ok"), ("Done.xlsx", "skipped"),
                                     ("Letter.docx", "ok"), ("Scan.pdf", "manual")])
         self.assertIn("already has the AMEX Public label", results[1]["message"])
-        self.assertTrue((self.folder / "Letter_Public.docx").is_file())
+        self.assertTrue((self.folder / "Letter_SB.docx").is_file())
         self.assertEqual(results[3]["container"], "pdf-protected")
 
     def test_expand_paths_from_folders(self):
@@ -454,6 +455,7 @@ class BatchTests(Base):
         (self.folder / "notes.txt").write_text("ignored")
         (self.folder / "~$lock.xlsx").write_bytes(b"")
         (self.folder / "Old_Public.xlsx").write_bytes(PLAIN_BYTES)
+        (self.folder / "Older_SB.docx").write_bytes(PLAIN_BYTES)
         sub = self.folder / "sub"
         sub.mkdir()
         (sub / "Deep.xlsm").write_bytes(ENCRYPTED_BYTES)
@@ -668,7 +670,7 @@ class MainTests(Base):
 
     def fake_report(self, source, *args, **kwargs):
         return {"label_after": asdict(PUBLIC), "output_container": "zip",
-                "output": str(source.with_name(f"{source.stem}_Public{source.suffix}"))}
+                "output": str(source.with_name(f"{source.stem}_SB{source.suffix}"))}
 
     def test_legacy_inspect_flag(self):
         with patch.object(relabel, "inspect", return_value={"path": "x", "type": "Excel", "label": None,
@@ -690,7 +692,7 @@ class MainTests(Base):
             code = relabel.main(["relabel", str(self.source), "--justification", "Approved", "--target", "internal"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.args[2], INTERNAL)
-        self.assertEqual(run.call_args.kwargs["output_tag"], "Internal")
+        self.assertEqual(run.call_args.kwargs["output_suffix"], "_SB")
         self.assertEqual(run.call_args.kwargs["maskable"], [PUBLIC])
 
     def test_skipped_files_do_not_fail_the_run(self):
@@ -747,6 +749,242 @@ class MainTests(Base):
                                  "--justification", "x"])
         self.assertEqual(code, 1)
         run.assert_called_once()
+
+
+    def test_zip_input_relabels_every_file_inside(self):
+        batch = self.folder / "Batch.zip"
+        with zipfile.ZipFile(batch, "w") as archive:
+            archive.writestr("Book.xlsx", ENCRYPTED_BYTES)
+            archive.writestr("Letters/Letter.docx", ENCRYPTED_BYTES)
+            archive.writestr("readme.txt", "ignored")
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            code = relabel.main(["relabel", str(batch), "--justification", "Approved"])
+        self.assertEqual(code, 0)
+        processed = sorted(str(call.args[0].relative_to(self.folder.resolve())).replace("\\", "/")
+                           for call in run.call_args_list)
+        self.assertEqual(processed, ["Batch/Book.xlsx", "Batch/Letters/Letter.docx"])
+        self.assertEqual({call.kwargs["output_suffix"] for call in run.call_args_list}, {"_SB"})
+
+    def test_output_suffix_option(self):
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            code = relabel.main(["relabel", str(self.source), "--justification", "x", "--output-suffix", " SB2 "])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["output_suffix"], " SB2 ")
+
+    def test_bad_output_suffix_fails_before_any_work(self):
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            code = relabel.main(["relabel", str(self.source), "--justification", "x", "--output-suffix", "a/b"])
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+
+    def test_run_config_output_suffix(self):
+        config = dict(relabel.RUN_CONFIG, mode="relabel", paths=[str(self.source)], justification="Approved",
+                      output_suffix="_Done")
+        with patch.dict(relabel.RUN_CONFIG, config), \
+                patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            self.assertEqual(relabel.main([]), 0)
+        self.assertEqual(run.call_args.kwargs["output_suffix"], "_Done")
+
+
+class OutputSuffixTests(Base):
+    def test_default_output_is_named_sb(self):
+        report = self.relabel()
+        self.assertEqual(report["output"], str(self.folder / f"{self.source.stem}_SB{self.suffix}"))
+
+    def test_custom_suffix(self):
+        report = self.relabel(output_suffix=" - SB")
+        self.assertEqual(Path(report["output"]).name, f"{self.source.stem} - SB{self.suffix}")
+
+    def test_suffix_validation(self):
+        self.assertEqual(relabel.check_output_suffix(None), "_SB")
+        self.assertEqual(relabel.check_output_suffix(" SB"), " SB")
+        for bad in ("", "   ", "a/b", "a\\b", "x?", "SB.", "a:b", "tab\t"):
+            with self.subTest(bad=bad), self.assertRaises(relabel.RelabelError):
+                relabel.check_output_suffix(bad)
+        with self.assertRaises(relabel.RelabelError):
+            self.relabel(output_suffix="bad|name")
+        self.assert_only_source_left()
+
+    def test_earlier_sb_outputs_are_not_picked_up_again(self):
+        self.relabel()
+        paths, errors = relabel.expand_paths([str(self.folder)])
+        self.assertEqual([p.name for p in paths], [self.source.name])
+        self.assertEqual(errors, {})
+
+
+class ZipInputTests(Base):
+    def make_zip(self, name, entries):
+        path = self.folder / name
+        with zipfile.ZipFile(path, "w") as archive:
+            for entry, data in entries.items():
+                archive.writestr(entry, data)
+        return path
+
+    def test_zip_is_extracted_next_to_it_and_all_documents_found(self):
+        batch = self.make_zip("Batch.zip", {
+            "Book.xlsx": ENCRYPTED_BYTES,
+            "Team/Letter.docx": ENCRYPTED_BYTES,
+            "Team/Deep/Report.xlsm": ENCRYPTED_BYTES,
+            "Team/Scan.pdf": PDF_PLAIN,
+            "Team/notes.txt": "ignored",
+            "Team/~$Letter.docx": b"lock file",
+            "Old_SB.xlsx": PLAIN_BYTES,
+            "Legacy.xls": b"old",
+            "__MACOSX/._Book.xlsx": b"junk",
+            ".DS_Store": b"junk",
+        })
+        before = batch.read_bytes()
+        paths, errors = relabel.expand_paths([str(batch)])
+        folder = (self.folder / "Batch").resolve()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(sorted(str(p.relative_to(folder)).replace("\\", "/") for p in paths),
+                         ["Book.xlsx", "Team/Deep/Report.xlsm", "Team/Letter.docx", "Team/Scan.pdf"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Save it as .xlsx", next(iter(errors.values())))
+        self.assertFalse((folder / "__MACOSX").exists())
+        self.assertFalse((folder / ".DS_Store").exists())
+        self.assertEqual((folder / "Team" / "Letter.docx").read_bytes(), ENCRYPTED_BYTES)
+        self.assertEqual(batch.read_bytes(), before)
+
+    def test_second_run_uses_a_new_folder(self):
+        batch = self.make_zip("Batch.zip", {"Book.xlsx": ENCRYPTED_BYTES})
+        (self.folder / "Batch").mkdir()
+        (self.folder / "Batch" / "mine.txt").write_text("keep")
+        paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual(errors, {})
+        self.assertEqual(paths, [(self.folder / "Batch (2)" / "Book.xlsx").resolve()])
+        self.assertEqual(sorted(p.name for p in (self.folder / "Batch").iterdir()), ["mine.txt"])
+
+    def test_relabel_files_from_zip_publishes_sb_copies(self):
+        batch = self.make_zip("Batch.zip", {"Book.xlsx": ENCRYPTED_BYTES, "Docs/Letter.docx": ENCRYPTED_BYTES})
+        paths, errors = relabel.expand_paths([str(batch)])
+        results = relabel.relabel_many(paths, RESTRICTED, PUBLIC, "Approved", staging_dir=self.staging,
+                                       run_office=self.run_office)
+        self.assertEqual([r["status"] for r in results], ["ok", "ok"])
+        folder = self.folder / "Batch"
+        self.assertEqual((folder / "Book_SB.xlsx").read_bytes(), PLAIN_BYTES)
+        self.assertEqual((folder / "Docs" / "Letter_SB.docx").read_bytes(), PLAIN_BYTES)
+        self.assertEqual((folder / "Book.xlsx").read_bytes(), ENCRYPTED_BYTES)
+
+    def test_only_restricted_files_in_zip_are_changed(self):
+        batch = self.make_zip("Batch.zip", {"Restricted.xlsx": ENCRYPTED_BYTES, "Public.docx": PLAIN_BYTES,
+                                            "Internal.xlsx": PLAIN_BYTES})
+        paths, _ = relabel.expand_paths([str(batch)])
+        labels = {"Restricted.xlsx": RESTRICTED, "Public.docx": PUBLIC, "Internal.xlsx": INTERNAL}
+        staged = {}
+        real_copy = relabel.shutil.copy2
+
+        def copy2(src, dst, *a, **k):
+            staged[str(dst)] = Path(src).name
+            return real_copy(src, dst, *a, **k)
+        self.office.label_for = lambda path: self.office.labels.get(path, labels.get(staged.get(path)))
+        with patch.object(relabel.shutil, "copy2", copy2):
+            results = relabel.relabel_many(paths, RESTRICTED, PUBLIC, "Approved", staging_dir=self.staging,
+                                           run_office=self.run_office, maskable=[INTERNAL])
+        self.assertEqual({Path(r["source"]).name: r["status"] for r in results},
+                         {"Restricted.xlsx": "ok", "Public.docx": "skipped", "Internal.xlsx": "skipped"})
+        self.assertEqual(sorted(p.name for p in (self.folder / "Batch").iterdir()),
+                         ["Internal.xlsx", "Public.docx", "Restricted.xlsx", "Restricted_SB.xlsx"])
+
+    def test_nested_zip_is_extracted(self):
+        inner = self.folder / "inner.zip"
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("Inner.docx", ENCRYPTED_BYTES)
+        batch = self.make_zip("Batch.zip", {"Book.xlsx": ENCRYPTED_BYTES, "More/inner.zip": inner.read_bytes()})
+        inner.unlink()
+        paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual(errors, {})
+        self.assertEqual(sorted(p.name for p in paths), ["Book.xlsx", "Inner.docx"])
+        self.assertTrue((self.folder / "Batch" / "More" / "inner" / "Inner.docx").is_file())
+
+    def test_nesting_limit(self):
+        inner = self.folder / "inner.zip"
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("Inner.docx", ENCRYPTED_BYTES)
+        batch = self.make_zip("Batch.zip", {"Book.xlsx": ENCRYPTED_BYTES, "inner.zip": inner.read_bytes()})
+        inner.unlink()
+        with patch.object(relabel, "ZIP_MAX_DEPTH", 0):
+            paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual([p.name for p in paths], ["Book.xlsx"])
+        self.assertIn("nested more than 0 levels", " ".join(errors.values()))
+
+    def test_entries_that_would_leave_the_folder_are_not_extracted(self):
+        batch = self.make_zip("Evil.zip", {
+            "../Escaped.xlsx": ENCRYPTED_BYTES,
+            "Sub/../../Escaped2.docx": ENCRYPTED_BYTES,
+            "/abs/Rooted.xlsx": ENCRYPTED_BYTES,
+            "C:/Windows/Drive.xlsx": ENCRYPTED_BYTES,
+            "..\\Back.xlsx": ENCRYPTED_BYTES,
+            "Good.xlsx": ENCRYPTED_BYTES,
+        })
+        folder, problems = relabel.extract_zip(batch)
+        self.assertEqual(sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()),
+                         ["Good.xlsx"])
+        self.assertEqual(len(problems), 5)
+        self.assertTrue(all("outside the extraction folder" in m for m in problems.values()))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["Evil", "Evil.zip", self.source.name])
+
+    def test_password_protected_and_link_entries_are_reported(self):
+        link = zipfile.ZipInfo("Link.xlsx")
+        link.external_attr = (0o120777 << 16)
+        batch = self.make_zip("Batch.zip", {"Locked.xlsx": ENCRYPTED_BYTES, link: "/etc/passwd",
+                                            "Open.xlsx": ENCRYPTED_BYTES})
+        # Python can't write encrypted entries: set the "encrypted" flag in Locked.xlsx's central directory record.
+        data = bytearray(batch.read_bytes())
+        record = data.index(b"PK\x01\x02")
+        while data[record + 46:record + 46 + len(b"Locked.xlsx")] != b"Locked.xlsx":
+            record = data.index(b"PK\x01\x02", record + 4)
+        data[record + 8] |= 0x1
+        batch.write_bytes(bytes(data))
+        with zipfile.ZipFile(batch) as archive:
+            self.assertTrue(archive.getinfo("Locked.xlsx").flag_bits & 0x1)
+        paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual([p.name for p in paths], ["Open.xlsx"])
+        text = " ".join(errors.values())
+        self.assertIn("Locked.xlsx: password-protected", text)
+        self.assertIn("Link.xlsx: links are not extracted", text)
+
+    def test_size_limit_removes_the_new_folder(self):
+        batch = self.make_zip("Big.zip", {"A.xlsx": b"x" * 5000, "B.xlsx": b"y" * 5000})
+        with patch.object(relabel, "ZIP_MAX_BYTES", 6000):
+            paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual(paths, [])
+        self.assertIn("when extracted", errors[str(batch)])
+        self.assertFalse((self.folder / "Big").exists())
+
+    def test_file_count_limit(self):
+        batch = self.make_zip("Many.zip", {f"{i}.xlsx": b"x" for i in range(5)})
+        with patch.object(relabel, "ZIP_MAX_FILES", 3):
+            with self.assertRaisesRegex(relabel.RelabelError, "more than 3 files"):
+                relabel.extract_zip(batch)
+        self.assertFalse((self.folder / "Many").exists())
+
+    def test_damaged_zip(self):
+        bad = self.folder / "Broken.zip"
+        bad.write_bytes(b"PK\x03\x04 not really a zip")
+        paths, errors = relabel.expand_paths([str(bad)])
+        self.assertEqual(paths, [])
+        self.assertIn("not a valid .zip", errors[str(bad)])
+        self.assertFalse((self.folder / "Broken").exists())
+
+    def test_missing_zip(self):
+        paths, errors = relabel.expand_paths([str(self.folder / "Nope.zip")])
+        self.assertEqual(paths, [])
+        self.assertIn("File does not exist", errors[str(self.folder / "Nope.zip")])
+
+    def test_zip_without_documents(self):
+        batch = self.make_zip("Photos.zip", {"a.png": b"png"})
+        paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual(paths, [])
+        self.assertIn("No Excel, Word or PDF files in Photos.zip", errors[str(batch)])
+
+    def test_inspect_accepts_zip(self):
+        batch = self.make_zip("Batch.zip", {"Scan.pdf": PDF_PURVIEW})
+        self.assertEqual(relabel.main(["inspect", str(batch)]), 0)
 
 
 if __name__ == "__main__":

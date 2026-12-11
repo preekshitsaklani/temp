@@ -13,7 +13,12 @@ See PDF_GUIDANCE below and the README for the supported ways.
 
 Source files are never opened for writing. A staging copy is relabeled in a
 dedicated hidden Excel or Word instance, verified, and published as
-<name>_Public<ext>.
+<name>_SB<ext> (the ending is set by "output_suffix" / --output-suffix).
+
+A .zip file can be given instead of a file or folder: it is extracted into a new
+folder next to it, and every Excel, Word and PDF file inside (subfolders and
+nested .zip files included) is processed. Excel or Word is chosen per file, and
+only files that have the AMEX Restricted label are changed.
 
 Run it from an IDE with the Run button (fill in RUN_CONFIG below or answer the
 prompts), or from any Python console:
@@ -21,6 +26,7 @@ prompts), or from any Python console:
     python relabel.py inspect "C:\\Work\\Book.xlsx" "C:\\Work\\Letter.docx" "C:\\Work\\Scan.pdf"
     python relabel.py inspect "C:\\Work\\Folder"
     python relabel.py relabel "C:\\Work\\Folder" --justification "Approved by ..."
+    python relabel.py relabel "C:\\Work\\Batch.zip" --justification "Approved by ..."
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import threading
 import time
 import traceback
 import uuid
+import zipfile
 
 
 # ---------------------------------------------------------------------------
@@ -49,16 +56,17 @@ import uuid
 # ---------------------------------------------------------------------------
 RUN_CONFIG = {
     "mode": "",                    # "inspect" or "relabel"
-    "paths": [],                   # Files and/or folders, e.g. [r"C:\Work\Book.xlsx", r"C:\Work\Docs"]
+    "paths": [],                   # Files, folders and/or .zip files, e.g. [r"C:\Work\Book.xlsx", r"C:\Work\Batch.zip"]
     "recursive": False,            # Include subfolders of the folders above
     "justification": "",           # Shown in the Purview audit log for the downgrade
     "target": "public",            # Label for Restricted files: "public" or "internal" (if configured)
     "output_dir": "",              # Empty: next to each source file
+    "output_suffix": "_SB",        # Added to the file name: Book.xlsx -> Book_SB.xlsx
     "timeout_seconds": 300,        # Per file
     "allow_encrypted_output": False,
 }
 
-TOOL_VERSION = "2.1.0"
+TOOL_VERSION = "2.2.0"
 HERE = Path(__file__).resolve().parent
 PROFILE = HERE / "labels.json"
 LOG_DIR = HERE / "logs"
@@ -67,6 +75,13 @@ WORD_FORMATS = frozenset({".docx", ".docm", ".dotx", ".dotm"})
 PDF_FORMATS = frozenset({".pdf"})
 FORMATS = EXCEL_FORMATS | WORD_FORMATS | PDF_FORMATS
 LEGACY_FORMATS = {".xls": ".xlsx", ".xlt": ".xltx", ".doc": ".docx", ".dot": ".dotx"}
+DEFAULT_OUTPUT_SUFFIX = "_SB"
+# File names ending like this are outputs of earlier runs and are not picked up again from folders.
+OUTPUT_SUFFIXES = ("_SB", "_Public", "_Internal", "_Masked")
+ZIP_MAX_FILES = 10_000             # Limits for a .zip input (and the .zip files inside it, together).
+ZIP_MAX_BYTES = 4 * 1024 ** 3
+ZIP_MAX_DEPTH = 3                  # .zip inside .zip inside .zip
+ZIP_SKIPPED_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 DEFAULT_TIMEOUT_SECONDS = 300
 LABEL_CONFIRM_SECONDS = 30
 QUIT_WAIT_SECONDS = 30
@@ -98,6 +113,10 @@ log = logging.getLogger("relabel")
 
 class RelabelError(Exception):
     """An expected failure with a message meant for the user."""
+
+
+class ZipTooLarge(RelabelError):
+    """A .zip input (with the .zip files inside it) is over the extraction limits."""
 
 
 class AlreadyMaskable(RelabelError):
@@ -328,6 +347,16 @@ def load_profile(path=None):
 # ---------------------------------------------------------------------------
 # File helpers (no Office needed)
 # ---------------------------------------------------------------------------
+def check_output_suffix(value):
+    """The text added to output file names (default _SB). Must be usable in a Windows file name."""
+    suffix = DEFAULT_OUTPUT_SUFFIX if value is None else str(value)
+    bad = set('<>:"/\\|?*') & set(suffix)
+    if not suffix.strip() or bad or suffix.endswith(".") or any(ord(c) < 32 for c in suffix):
+        raise RelabelError(f"The output suffix {value!r} can't be used in a file name "
+                           f"(it must not be empty or contain {' '.join(sorted(bad)) or 'control characters'}).")
+    return suffix
+
+
 def document_path(value):
     path = Path(str(value).strip().strip('"')).expanduser().resolve()
     suffix = path.suffix.lower()
@@ -345,21 +374,50 @@ def document_path(value):
 workbook_path = document_path  # Name used by version 2.0.
 
 
+def _documents_in(folder, recursive, errors):
+    """Supported files in a folder. Legacy .xls/.doc files are reported in `errors`."""
+    pattern = "**/*" if recursive else "*"
+    found = []
+    for p in sorted(folder.glob(pattern)):
+        if not p.is_file() or p.name.startswith("~$"):
+            continue
+        suffix = p.suffix.lower()
+        if suffix in LEGACY_FORMATS:
+            errors[str(p)] = (f"{p.name}: legacy {suffix} files can't carry built-in sensitivity labels. "
+                              f"Save it as {LEGACY_FORMATS[suffix]} in Office first.")
+        elif suffix in FORMATS and not p.stem.endswith(OUTPUT_SUFFIXES):  # Skip outputs of earlier runs.
+            found.append(p.resolve())
+    return found
+
+
 def expand_paths(values, recursive=False):
-    """Files are used as given (validation errors are reported per file); folders expand to supported files.
+    """Files are used as given (validation errors are reported per file); folders expand to supported
+    files; a .zip is extracted to a new folder next to it and all of its files are used (subfolders too).
 
     Returns (paths, errors) where errors maps a given value to its message.
     """
     paths, errors = [], {}
     for value in values:
         raw = Path(str(value).strip().strip('"')).expanduser()
+        if raw.suffix.lower() == ".zip":
+            if not raw.is_file():
+                errors[str(value)] = f"File does not exist: {raw.resolve()}"
+                continue
+            try:
+                folder, problems = extract_zip(raw)
+            except (RelabelError, OSError) as error:
+                errors[str(value)] = f"{raw.name}: {error}"
+                continue
+            for entry, message in problems.items():
+                errors[f"{raw.name}/{entry}"] = f"{raw.name}: {entry}: {message}"
+            found = _documents_in(folder, True, errors)
+            log.info("Extracted %s to %s: %d Excel, Word or PDF file(s) found.", raw.name, folder, len(found))
+            if not found:
+                errors[str(value)] = f"No Excel, Word or PDF files in {raw.name} (extracted to {folder})"
+            paths.extend(found)
+            continue
         if raw.is_dir():
-            pattern = "**/*" if recursive else "*"
-            found = sorted(
-                p.resolve() for p in raw.glob(pattern)
-                if p.is_file() and p.suffix.lower() in FORMATS and not p.name.startswith("~$")
-                and not p.stem.endswith(("_Public", "_Internal", "_Masked"))  # Skip outputs of earlier runs.
-            )
+            found = _documents_in(raw, recursive, errors)
             if not found:
                 errors[str(value)] = f"No Excel, Word or PDF files in folder: {raw.resolve()}"
             paths.extend(found)
@@ -370,6 +428,116 @@ def expand_paths(values, recursive=False):
             errors[str(value)] = str(error)
     unique = list(dict.fromkeys(paths))
     return unique, errors
+
+
+def _new_folder_for(zip_path):
+    """A folder that doesn't exist yet, next to the zip: 'Batch', else 'Batch (2)', 'Batch (3)', ..."""
+    base = zip_path.parent / (zip_path.stem.strip() or "extracted")
+    for number in range(1, 1000):
+        folder = base if number == 1 else base.with_name(f"{base.name} ({number})")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            continue
+    raise RelabelError(f"Could not create a new folder for {zip_path.name} in {zip_path.parent}")
+
+
+def _safe_member_path(folder, name):
+    """The extraction path of a zip entry, or None if the name would leave the folder."""
+    name = name.replace("\\", "/")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if not parts or name.startswith("/") or ":" in name or ".." in parts:
+        return None
+    target = folder.joinpath(*parts).resolve()
+    root = folder.resolve()
+    if target == root or root not in target.parents:
+        return None
+    return target
+
+
+def extract_zip(zip_path, *, _depth=0, _budget=None):
+    """Extract a .zip into a new folder next to it (nested .zip files too, up to ZIP_MAX_DEPTH levels).
+
+    The zip itself is only read. Entries that would land outside the folder, links and password-protected
+    entries are not extracted; existing files are never overwritten. Returns (folder, problems) where
+    problems maps an entry name to the reason it was not extracted. Raises RelabelError if the zip is
+    damaged or too large; the new folder is then removed again.
+    """
+    zip_path = Path(zip_path).resolve()
+    budget = _budget if _budget is not None else {"files": 0, "bytes": 0}
+    problems = {}
+    try:
+        archive = zipfile.ZipFile(zip_path)
+    except zipfile.BadZipFile:
+        raise RelabelError("not a valid .zip file (or it is damaged).") from None
+    folder = None
+    try:
+        with archive:
+            folder = _new_folder_for(zip_path)
+            nested = []
+            for info in archive.infolist():
+                name = info.filename
+                if info.is_dir() or name.startswith("__MACOSX/") or Path(name).name in ZIP_SKIPPED_NAMES:
+                    continue
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    problems[name] = "links are not extracted"
+                    continue
+                if info.flag_bits & 0x1:
+                    problems[name] = ("password-protected in the zip. Extract it yourself with the password, "
+                                      "then give the folder to this tool.")
+                    continue
+                target = _safe_member_path(folder, name)
+                if target is None:
+                    problems[name] = "the name points outside the extraction folder; not extracted"
+                    continue
+                budget["files"] += 1
+                if budget["files"] > ZIP_MAX_FILES:
+                    raise ZipTooLarge(f"more than {ZIP_MAX_FILES} files; extract it yourself and give the folder.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with archive.open(info) as source, open(target, "xb") as destination:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            budget["bytes"] += len(chunk)
+                            if budget["bytes"] > ZIP_MAX_BYTES:
+                                raise ZipTooLarge(f"more than {ZIP_MAX_BYTES // 1024 ** 3} GB when extracted; "
+                                                   "extract it yourself and give the folder.")
+                            destination.write(chunk)
+                except FileExistsError:
+                    problems[name] = "the zip has this file twice; only the first one was extracted"
+                    continue
+                except OSError as error:
+                    target.unlink(missing_ok=True)
+                    problems[name] = f"could not be extracted ({error.strerror or error})"
+                    continue
+                if target.suffix.lower() == ".zip":
+                    nested.append(target)
+        for inner in nested:
+            entry = str(inner.relative_to(folder))
+            if _depth + 1 > ZIP_MAX_DEPTH:
+                problems[entry] = f"zip files nested more than {ZIP_MAX_DEPTH} levels deep are not extracted"
+                continue
+            try:
+                _, inner_problems = extract_zip(inner, _depth=_depth + 1, _budget=budget)
+            except ZipTooLarge:
+                raise
+            except RelabelError as error:
+                problems[entry] = str(error)
+                continue
+            for inner_entry, message in inner_problems.items():
+                problems[f"{entry}/{inner_entry}"] = message
+    except zipfile.BadZipFile as error:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise RelabelError(f"the .zip file is damaged ({error}).") from None
+    except BaseException:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder, problems
 
 
 def file_container(path):
@@ -888,8 +1056,8 @@ def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
 
 def relabel(source, restricted, public, justification, *, output_dir=None, staging_dir=None,
             timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_office=run_in_office,
-            maskable=(), output_tag="Public"):
-    """Relabel a staging copy to `public` (the target label), verify it, and publish <stem>_<tag><ext>.
+            maskable=(), output_suffix=DEFAULT_OUTPUT_SUFFIX):
+    """Relabel a staging copy to `public` (the target label), verify it, and publish <stem><suffix><ext>.
 
     Files that already have the target label or one of the `maskable` labels raise AlreadyMaskable.
     Returns an audit report.
@@ -901,7 +1069,7 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     output_dir = Path(output_dir) if output_dir else source.parent
     if not output_dir.is_dir():
         raise RelabelError(f"Output folder does not exist: {output_dir}")
-    destination = output_dir / f"{source.stem}_{output_tag}{source.suffix}"
+    destination = output_dir / f"{source.stem}{check_output_suffix(output_suffix)}{source.suffix}"
     if os.path.lexists(destination):
         raise RelabelError(f"Output already exists: {destination}")
 
@@ -1040,12 +1208,14 @@ def build_parser():
     inspect_cmd = commands.add_parser("inspect", help="Show label and protection state (read-only)")
     relabel_cmd = commands.add_parser("relabel", help="Save verified Public copies of Restricted files")
     for command in (inspect_cmd, relabel_cmd):
-        command.add_argument("paths", nargs="+", help="Excel, Word or PDF files, or folders")
+        command.add_argument("paths", nargs="+", help="Excel, Word or PDF files, folders, or .zip files")
         command.add_argument("--recursive", action="store_true", help="Include subfolders")
         command.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per file")
         command.add_argument("--config", help="Path to labels.json (default: next to this script)")
     relabel_cmd.add_argument("--justification")
     relabel_cmd.add_argument("--output-dir")
+    relabel_cmd.add_argument("--output-suffix", default=DEFAULT_OUTPUT_SUFFIX,
+                             help="Added to output file names (default: _SB, so Book.xlsx -> Book_SB.xlsx)")
     relabel_cmd.add_argument("--staging-dir")
     relabel_cmd.add_argument("--target", choices=["public", "internal"], default="public",
                              help="Label to give Restricted files (default: public)")
@@ -1071,13 +1241,14 @@ def _args_from_run_config():
     if isinstance(paths, (str, Path)):
         paths = [paths]
     if not paths:
-        paths = [input("File or folder path: ")]
+        paths = [input("File, folder or .zip path: ")]
     return argparse.Namespace(
         mode=mode,
         paths=[str(p) for p in paths],
         recursive=bool(RUN_CONFIG.get("recursive")),
         justification=RUN_CONFIG.get("justification") or None,
         output_dir=RUN_CONFIG.get("output_dir") or None,
+        output_suffix=RUN_CONFIG.get("output_suffix") or DEFAULT_OUTPUT_SUFFIX,
         staging_dir=None,
         config=None,
         target=(RUN_CONFIG.get("target") or "public").strip().lower(),
@@ -1130,6 +1301,7 @@ def run_inspect(paths, timeout, config=None):
 
 
 def run_relabel(paths, args):
+    check_output_suffix(getattr(args, "output_suffix", None))  # Fail before any work.
     office_files = [p for p in paths if p.suffix.lower() not in PDF_FORMATS]
     if office_files:
         require_windows()
@@ -1148,7 +1320,7 @@ def run_relabel(paths, args):
         paths, restricted, public, justification,
         output_dir=args.output_dir, staging_dir=args.staging_dir, timeout=args.timeout,
         allow_encrypted_output=args.allow_encrypted_output,
-        maskable=maskable, output_tag=target_kind.capitalize(),
+        maskable=maskable, output_suffix=getattr(args, "output_suffix", None) or DEFAULT_OUTPUT_SUFFIX,
     )
     report_path = write_report({"tool_version": TOOL_VERSION, "results": results})
 

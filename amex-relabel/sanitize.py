@@ -15,7 +15,7 @@ Pipeline for each file (see README, "Sanitize pipeline"):
   6. Only then apply the AMEX Public label (or keep Restricted with classification="keep"), save,
      reopen, and verify the label.
   7. If the output is unencrypted, scan its package independently (package_scan.py).
-  8. Publish <name>_Public<ext> (or _Masked) without overwriting, and delete the staging copy.
+  8. Publish <name>_SB<ext> (suffix configurable) without overwriting, and delete the staging copy.
      Optionally export a PDF from the sanitized Office file (Office's Save as PDF keeps the label).
   9. Write an audit report with counts, locations, label IDs and hashes. No PII is in it.
 
@@ -59,13 +59,14 @@ from relabel import (EXCEL, WORD, RelabelError, apply_label, close_quietly, open
 # ---------------------------------------------------------------------------
 RUN_CONFIG = {
     "mode": "",                  # "inspect" or "run"
-    "paths": [],                 # Files and/or folders
+    "paths": [],                 # Files, folders and/or .zip files
     "recursive": False,
     "justification": "",         # Recorded with the label downgrade
     "classification": "public",  # After validation: "public" (AMEX Public), "internal" (AMEX Internal), or
                                  # "keep" (the file keeps its own label: Restricted stays Restricted)
     "masking_config": "",        # Empty: masking.json next to this script if present, else built-in rules
     "output_dir": "",            # Empty: next to each source file
+    "output_suffix": "_SB",      # Added to output file names: Book.xlsx -> Book_SB.xlsx
     "export_pdf": False,         # Also save a PDF of each sanitized Word/Excel file
     "pdf_password_prompt": False,  # Ask for PDF passwords (for PDFs with standard encryption)
     "timeout_seconds": 600,
@@ -196,11 +197,12 @@ def sanitize_task(office_app, staging_file, sources, target, justification, rule
 # ---------------------------------------------------------------------------
 # One file
 # ---------------------------------------------------------------------------
-def _destination(source, output_dir, suffix_tag, suffix=None):
+def _destination(source, output_dir, output_suffix, suffix=None):
     output_dir = Path(output_dir) if output_dir else source.parent
     if not output_dir.is_dir():
         raise RelabelError(f"Output folder does not exist: {output_dir}")
-    destination = output_dir / f"{source.stem}_{suffix_tag}{suffix or source.suffix}"
+    name_suffix = core.check_output_suffix(output_suffix)
+    destination = output_dir / f"{source.stem}{name_suffix}{suffix or source.suffix}"
     if os.path.lexists(destination):
         raise RelabelError(f"Output already exists: {destination}")
     return destination
@@ -227,7 +229,8 @@ def resolve_target(classification, restricted, public, internal=None):
 
 def sanitize_office(source, state, restricted, public, justification, rules, *, classification="public",
                     internal=None, output_dir=None, staging_dir=None, timeout=core.DEFAULT_TIMEOUT_SECONDS,
-                    export_pdf_copy=False, allow_encrypted_output=False, run_office=core.run_in_office):
+                    export_pdf_copy=False, allow_encrypted_output=False, run_office=core.run_in_office,
+                    output_suffix=core.DEFAULT_OUTPUT_SUFFIX):
     office_app = EXCEL if state.family == "excel" else WORD
     if state.protection == "password":
         raise BlockedError("The file is encrypted with a password (not a sensitivity label). Remove the password "
@@ -237,9 +240,8 @@ def sanitize_office(source, state, restricted, public, justification, rules, *, 
     justification = (justification or "").strip()
     if target is not None and not justification:
         raise RelabelError("Enter the justification for the label change.")
-    tag = classification.capitalize() if target is not None else "Masked"
-    destination = _destination(source, output_dir, tag)
-    pdf_destination = _destination(source, output_dir, tag, ".pdf") if export_pdf_copy else None
+    destination = _destination(source, output_dir, output_suffix)
+    pdf_destination = _destination(source, output_dir, output_suffix, ".pdf") if export_pdf_copy else None
     if pdf_destination and target is None:
         raise RelabelError("PDF export is only offered for Public or Internal outputs.")
 
@@ -354,8 +356,8 @@ def _pdf_export_rules(rules):
 
 
 def sanitize_pdf_file(source, state, rules, *, output_dir=None, staging_dir=None, user_password=None,
-                      owner_password=None):
-    destination = _destination(source, output_dir, "Masked")
+                      owner_password=None, output_suffix=core.DEFAULT_OUTPUT_SUFFIX):
+    destination = _destination(source, output_dir, output_suffix)
     source_hash = core.sha256(source)
     staging_file = _staging(staging_dir, ".pdf")
     started = datetime.now(timezone.utc)
@@ -402,7 +404,7 @@ def process(paths, rules, restricted, public, justification, *, classification="
             if problem:
                 raise BlockedError(problem)
             if state.family == "pdf":
-                pdf_options = {k: v for k, v in options.items() if k in {"output_dir", "staging_dir"}}
+                pdf_options = {k: v for k, v in options.items() if k in {"output_dir", "staging_dir", "output_suffix"}}
                 user_pw, owner_pw = pdf_passwords.get(str(source), (None, None))
                 entry["report"] = sanitize_pdf_file(source, state, rules, user_password=user_pw,
                                                     owner_password=owner_pw, **pdf_options)
@@ -468,6 +470,8 @@ def build_parser():
                          help="Label after validation: public (default), internal, or keep the file's own label")
     run_cmd.add_argument("--masking-config", help="masking.json (default: next to this script, if present)")
     run_cmd.add_argument("--output-dir")
+    run_cmd.add_argument("--output-suffix", default=core.DEFAULT_OUTPUT_SUFFIX,
+                         help="Added to output file names (default: _SB, so Book.xlsx -> Book_SB.xlsx)")
     run_cmd.add_argument("--staging-dir")
     run_cmd.add_argument("--export-pdf", action="store_true", help="Also save a PDF of each sanitized Office file")
     run_cmd.add_argument("--pdf-password-prompt", action="store_true", help="Ask for passwords of encrypted PDFs")
@@ -483,13 +487,14 @@ def _args_from_run_config():
     if isinstance(paths, (str, Path)):
         paths = [paths]
     if not paths:
-        paths = [input("File or folder path: ")]
+        paths = [input("File, folder or .zip path: ")]
     return argparse.Namespace(
         mode=mode, paths=[str(p) for p in paths], recursive=bool(RUN_CONFIG.get("recursive")),
         justification=RUN_CONFIG.get("justification") or None,
         classification=RUN_CONFIG.get("classification") or "public",
         masking_config=RUN_CONFIG.get("masking_config") or None, config=None,
         output_dir=RUN_CONFIG.get("output_dir") or None, staging_dir=None,
+        output_suffix=RUN_CONFIG.get("output_suffix") or core.DEFAULT_OUTPUT_SUFFIX,
         export_pdf=bool(RUN_CONFIG.get("export_pdf")), pdf_password_prompt=bool(RUN_CONFIG.get("pdf_password_prompt")),
         allow_encrypted_output=False, timeout=int(RUN_CONFIG.get("timeout_seconds") or 600), debug=False,
     )
@@ -516,6 +521,7 @@ def _ask_pdf_passwords(paths):
 
 
 def run(paths, args):
+    output_suffix = core.check_output_suffix(getattr(args, "output_suffix", None))  # Fail before any work.
     rules = load_rules(args.masking_config)
     office = [p for p in paths if p.suffix.lower() != ".pdf"]
     restricted = public = internal = None
@@ -531,7 +537,7 @@ def run(paths, args):
     results = process(paths, rules, restricted, public, justification, classification=args.classification,
                       internal=internal, pdf_passwords=passwords, output_dir=args.output_dir, staging_dir=args.staging_dir,
                       timeout=args.timeout, export_pdf_copy=args.export_pdf,
-                      allow_encrypted_output=args.allow_encrypted_output)
+                      allow_encrypted_output=args.allow_encrypted_output, output_suffix=output_suffix)
     report_path = core.write_report({"tool_version": TOOL_VERSION, "kind": "sanitize", "results": results})
     print("\nSummary")
     labels = {"ok": "OK         ", "needs-label": "NEEDS LABEL", "blocked": "BLOCKED    ", "failed": "FAILED     "}

@@ -118,7 +118,7 @@ class ExcelPipelineTests(PipelineCase):
         self.assertEqual(result["status"], "ok", result.get("message"))
         report = result["report"]
         output = Path(report["output"])
-        self.assertEqual(output, self.out / "Customers_Public.xlsx")
+        self.assertEqual(output, self.out / "Customers_SB.xlsx")
         self.assertEqual(detect.identify(output).protection, "none")
         self.assertEqual(report["label_before"]["label_id"], RESTRICTED.label_id)
         self.assertEqual(report["label_after"]["label_id"], PUBLIC.label_id)
@@ -182,7 +182,7 @@ class ExcelPipelineTests(PipelineCase):
         result = self.run_pipeline(source, "excel", classification="keep")
         self.assertEqual(result["status"], "ok", result.get("message"))
         report = result["report"]
-        self.assertTrue(report["output"].endswith("Customers_Masked.xlsx"))
+        self.assertTrue(report["output"].endswith("Customers_SB.xlsx"))
         self.assertEqual(report["label_after"]["label_id"], RESTRICTED.label_id)
         self.assertEqual(report["output_state"]["protection"], "purview")
         self.assertEqual(report["validation"]["package_scan"], "not possible (output is encrypted)")
@@ -291,7 +291,7 @@ class ExcelPipelineTests(PipelineCase):
         self.register(build_workbook)
         result = self.run_pipeline(source, "excel", classification="internal")
         self.assertEqual(result["status"], "ok", result.get("message"))
-        self.assertTrue(result["report"]["output"].endswith("Customers_Internal.xlsx"))
+        self.assertTrue(result["report"]["output"].endswith("Customers_SB.xlsx"))
         self.assertEqual(result["report"]["label_after"]["label_id"], INTERNAL.label_id)
         self.assertEqual(self.staged_document().set_label_calls, [INTERNAL.label_id])
 
@@ -331,11 +331,11 @@ class ExcelPipelineTests(PipelineCase):
 
     def test_existing_output_is_never_overwritten(self):
         source = self.source("Customers.xlsx")
-        (self.out / "Customers_Public.xlsx").write_bytes(b"keep me")
+        (self.out / "Customers_SB.xlsx").write_bytes(b"keep me")
         self.register(build_workbook)
         result = self.run_pipeline(source, "excel")
         self.assertEqual(result["status"], "failed")
-        self.assertEqual((self.out / "Customers_Public.xlsx").read_bytes(), b"keep me")
+        self.assertEqual((self.out / "Customers_SB.xlsx").read_bytes(), b"keep me")
 
 
 def build_document(path):
@@ -436,7 +436,7 @@ class WordPipelineTests(PipelineCase):
         self.register(build_document)
         result = self.run_pipeline(source, "word", export_pdf_copy=True)
         self.assertEqual(result["status"], "ok", result.get("message"))
-        pdf = self.out / "Letter_Public.pdf"
+        pdf = self.out / "Letter_SB.pdf"
         self.assertTrue(pdf.is_file())
         self.assertIn(result["report"]["pdf"]["validation"], {"passed", "skipped (PyMuPDF not installed)"})
         self.assertEqual(len(self.staged_document().exported), 1)

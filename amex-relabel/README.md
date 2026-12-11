@@ -39,7 +39,7 @@ Your label policy must also allow the downgrade, usually with a justification.
 ## 2. Architecture (`sanitize.py`)
 
 ```
-input files/folders
+input files / folders / .zip files (a .zip is extracted to a new folder next to it, nested zips too)
   │
   ├─ 1 Identify (detect.py, read-only bytes)
   │     ZIP + [Content_Types].xml → Excel/Word, unencrypted
@@ -59,13 +59,13 @@ input files/folders
   │   8 reopen read-only → verify label GUIDs → rescan again → optional Save-as-PDF export
   │   9 output unencrypted? → independent package scan of every XML part (package_scan.py)
   │      still encrypted under Public → FAILED (unless --allow-encrypted-output)
-  │  10 publish <name>_Public<ext> (never overwrites, hash-verified), delete staging copy
+  │  10 publish <name>_SB<ext> (never overwrites, hash-verified), delete staging copy
   │
   ├─ PDF ──────────────────────────────────────────────────────────────────────────────────
   │   Purview → BLOCKED (never opened) · standard encryption → flags/passwords enforced
   │   redact (PyMuPDF) → remove annotations/forms/links/attachments/JS/metadata/bookmarks
   │   → save unencrypted to staging → reopen → rescan text + every PDF object string
-  │   → publish <name>_Masked.pdf, status NEEDS LABEL
+  │   → publish <name>_SB.pdf, status NEEDS LABEL
   │
   └─ 11 audit report logs\reports\*.json and log logs\relabel_YYYYMMDD.log
         (counts, locations, label GUIDs, hashes, rights decisions; never PII values)
@@ -135,7 +135,7 @@ So Save-as-PDF gives a labeled (and, for Restricted, encrypted) PDF, while Print
 
 ### What is needed to process your Purview-protected PDFs (pick one)
 
-1. **Best: start from the source.** Mask the Word/Excel original with `sanitize.py --export-pdf`, which gives a validated `_Public.pdf` made by Office's Save-as-PDF.
+1. **Best: start from the source.** Mask the Word/Excel original with `sanitize.py --export-pdf`, which gives a validated `_SB.pdf` made by Office's Save-as-PDF.
 2. **Rights:** the document owner or Purview admin grants you **EXTRACT (Copy)** or **OWNER (Full Control)**, or relabels the PDF. Then use the Purview client to remove the protection *if the policy allows it*, and run `sanitize.py` on the resulting unprotected PDF.
 3. **Automation at scale:** IT builds a .NET/C++ service on the MIP SDK. It needs the app registration above with admin consent, runs under identities that hold OWNER/EXTRACT, and either redacts or calls this tool on the decrypted copy inside a controlled environment. It then labels the output with the SDK.
 
@@ -265,10 +265,11 @@ python sanitize.py run "C:\Work\Incoming" --justification "Masked per ticket <id
 ```
 
 - Source files may have any configured label: **Restricted, Internal or Public**. All of them are masked.
-- `--classification public` (the default) gives `<name>_Public<ext>` with AMEX Public. A file that is already Public keeps its label; no label change and no justification prompt in Purview.
-- `internal` gives `<name>_Internal<ext>` with AMEX Internal.
-- `keep` gives `<name>_Masked<ext>` with the file's own label (Restricted stays Restricted), for when a downgrade isn't permitted yet.
-- `--export-pdf` also writes `<name>_Public.pdf` from the sanitized Office file.
+- Outputs are named `<name>_SB<ext>` (`Book.xlsx` → `Book_SB.xlsx`). Change the ending with `--output-suffix` or `"output_suffix"` in `RUN_CONFIG`.
+- `--classification public` (the default) gives AMEX Public. A file that is already Public keeps its label; no label change and no justification prompt in Purview.
+- `internal` gives AMEX Internal.
+- `keep` keeps the file's own label (Restricted stays Restricted), for when a downgrade isn't permitted yet.
+- `--export-pdf` also writes `<name>_SB.pdf` from the sanitized Office file.
 - Statuses in the summary and report:
   - **OK**: published and labeled
   - **NEEDS LABEL**: redacted PDF without a label
@@ -277,10 +278,25 @@ python sanitize.py run "C:\Work\Incoming" --justification "Masked per ticket <id
 - Exit codes: `0` all OK, `1` a failure, `2` some files blocked or needing a label, `130` canceled.
 - Redacted PDFs need a label: use the Purview client (File Explorer → Sensitivity), SharePoint/OneDrive, or produce them with `--export-pdf` instead.
 
-`relabel.py` (label change without masking): `python relabel.py relabel <paths> --justification "…" [--target public|internal]`.
-- Restricted files get the target label (`_Public` or `_Internal`).
-- Files that already have **Internal or Public** are reported as **SKIPPED**, because your masker can read them as they are; no copy is made.
-- Files with any other label fail with the IDs found.
+### `relabel.py`: label change only (Restricted → Public), e.g. for a whole .zip
+
+```text
+python relabel.py relabel "C:\Work\Batch.zip" --justification "Approved by …"
+       [--target public|internal] [--output-suffix _SB] [--output-dir D:\Local\Out]
+```
+
+Or in the IDE: set `RUN_CONFIG` in `relabel.py` (`"mode": "relabel"`, `"paths": [r"C:\Work\Batch.zip"]`, `"justification": "…"`) and click **Run**.
+
+What happens:
+1. **A `.zip`** is extracted into a new folder next to it (`Batch.zip` → `Batch\`; `Batch (2)\` if `Batch\` exists). The zip itself is only read. Subfolders and `.zip` files inside it (up to 3 levels) are included. Not extracted, and reported: entries whose names point outside the folder, links, and password-protected entries. Limits: 10,000 files and 4 GB.
+2. **Every file is checked.** Excel files (`.xlsx .xlsm .xlsb .xltx .xltm`) are opened in Excel, Word files (`.docx .docm .dotx .dotm`) in Word, chosen per file. Legacy `.xls`/`.doc` files are reported (they can't carry labels). Other files are ignored.
+3. **The label is read from each file**:
+   - **AMEX Restricted**: changed to AMEX Public (or `--target internal`), verified, and saved as **`<name>_SB<ext>`** next to the extracted file (or in `--output-dir`). The extracted original is not changed.
+   - **AMEX Internal or Public**: **SKIPPED**, because your masker can read them as they are; no copy is made.
+   - Any other label, or no label: **FAILED**, with the IDs found.
+4. PDFs are listed as **MANUAL**: no supported API changes an existing PDF's label (§3).
+
+Files whose names already end in `_SB` (or `_Public`, `_Internal`, `_Masked`) are outputs of earlier runs and are not processed again. `inspect` also accepts a `.zip`.
 
 ## 8. Permission and configuration messages
 
@@ -329,10 +345,10 @@ Other Office errors (timeouts, `0x800706BA`, `already in use`, Word process look
   - **real PyMuPDF redaction**: PII gone from the text and the bytes, annotations, forms and bookmarks removed
   - permission enforcement: print-only blocked, wrong owner password blocked, owner password accepted, user password
   - image policy
-- `tests/test_relabel.py`: the v2 relabel tests.
+- `tests/test_relabel.py`: the relabel tests, including `.zip` input (nested zips, names that point outside the folder, links, password-protected entries, size/count limits, damaged zips, only Restricted files changed) and `_SB` output names.
 
 **What was tested where:**
-- In this build environment (Linux), all **101 tests pass** with PyMuPDF 2.2, openpyxl and python-docx installed. Without PyMuPDF, 96 pass and 5 are skipped. The CLI was also run on synthetic PDFs.
+- In this build environment (Linux), all **136 tests pass** with PyMuPDF 2.2, openpyxl and python-docx installed. Without PyMuPDF, 131 pass and 5 are skipped. The CLIs were also run on a synthetic `.zip` (extraction, file discovery, `_SB` naming of a redacted PDF).
 - **Not tested here: real Excel, Word or Purview.** No Windows or Office is available in this environment. The COM calls follow Microsoft's documented object model, but run the steps below before using real data.
 
 **Windows end-to-end, with fictional data only:**
@@ -341,8 +357,8 @@ Other Office errors (timeouts, `0x800706BA`, `already in use`, Word process look
 3. `python sanitize.py inspect C:\Temp\T`: Office files show `purview` and the Restricted GUIDs.
 4. `python sanitize.py run C:\Temp\T --justification "Synthetic test" --export-pdf --output-dir C:\Temp\Out`
 5. Check:
-   - the `_Public` files open with AMEX Public and contain only tokens where PII was;
-   - `syn_Masked.pdf` is redacted and reported as NEEDS LABEL;
+   - the `_SB` Office files open with AMEX Public and contain only tokens where PII was;
+   - `syn_SB.pdf` is redacted and reported as NEEDS LABEL;
    - the report shows `package_scan: passed`.
 6. In Word, use Save as PDF on the *Restricted* `syn.docx`, then run `sanitize.py run` on that PDF. It must be **BLOCKED** with the Purview requirements.
 7. Negative checks:
@@ -351,6 +367,7 @@ Other Office errors (timeouts, `0x800706BA`, `already in use`, Word process look
    - use wrong GUIDs in `labels.json`.
 
    Afterwards there should be no leftover `EXCEL.EXE`/`WINWORD.EXE` processes and nothing in `%LOCALAPPDATA%\AmexRelabel\staging`.
+8. Zip input: put the Restricted `syn.xlsx` and `syn.docx`, plus an Internal or Public file, into `C:\Temp\Batch.zip` (File Explorer → Send to → Compressed folder). Run `python relabel.py relabel C:\Temp\Batch.zip --justification "Synthetic test"`. Expect `C:\Temp\Batch\syn_SB.xlsx` and `syn_SB.docx` with AMEX Public, and the Internal/Public file reported as SKIPPED.
 
 ## 11. Earlier issue: `CreateJobObject` traceback (v2)
 

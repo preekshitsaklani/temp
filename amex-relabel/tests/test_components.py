@@ -296,7 +296,7 @@ class PdfTests(unittest.TestCase):
         results = sanitize.process([self.source], self.rules, None, None, None, output_dir=out,
                                    staging_dir=self.root / "staging")
         self.assertEqual(results[0]["status"], "needs-label")
-        self.assertTrue((out / "letter_Masked.pdf").is_file())
+        self.assertTrue((out / "letter_SB.pdf").is_file())
         self.assertEqual(list((self.root / "staging").iterdir()), [])
 
 
