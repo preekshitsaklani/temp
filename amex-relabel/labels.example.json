@@ -1,0 +1,17 @@
+{
+  "restricted": {
+    "name": "AMEX Restricted",
+    "label_id": "REPLACE_WITH_RESTRICTED_LABEL_GUID",
+    "site_id": "REPLACE_WITH_TENANT_GUID"
+  },
+  "internal": {
+    "name": "AMEX Internal",
+    "label_id": "REPLACE_WITH_INTERNAL_LABEL_GUID",
+    "site_id": "REPLACE_WITH_TENANT_GUID"
+  },
+  "public": {
+    "name": "AMEX Public",
+    "label_id": "REPLACE_WITH_PUBLIC_LABEL_GUID",
+    "site_id": "REPLACE_WITH_TENANT_GUID"
+  }
+}
