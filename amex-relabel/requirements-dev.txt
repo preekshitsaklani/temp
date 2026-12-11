@@ -1,0 +1,4 @@
+-r requirements.txt
+# Optional: synthetic test files and independent checks of unencrypted outputs.
+openpyxl>=3.1
+python-docx>=1.2
