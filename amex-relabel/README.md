@@ -229,7 +229,15 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", base + r"\r
 
 ## 6. Configure
 
-1. `labels.json`: copy `labels.example.json` and fill in the Restricted and Public label GUIDs and the tenant GUID. Run `python relabel.py inspect <file>` on a Restricted file and a Public file to read them. Only GUIDs are enforced; names are informational.
+1. `labels.json`: copy `labels.example.json` and fill in the GUIDs. All labels share **one tenant ID** (`site_id`), and **each label has its own label ID**:
+
+   | Entry | Required | Used for |
+   |---|---|---|
+   | `restricted` | yes | Files that must be masked/relabeled |
+   | `internal` | optional | Files your masker can already read; also a possible target (`--classification internal`, `relabel.py --target internal`) |
+   | `public` | yes | Default target; files your masker can already read |
+
+   A label is the same in Excel and Word, so one entry covers both. Run `python sanitize.py inspect <files>` on one file of each label to read the IDs. Once `labels.json` exists, `inspect` also prints `Configured: Restricted / Internal / Public`, or `NOT one of the labels in labels.json`. Leave out `internal`, or keep its placeholder, if you don't need it. If one label ever shows more than one ID, list the extra IDs in `"other_label_ids": [...]` for that entry. They are used for recognition only; `label_id` is the one that gets applied. Only GUIDs are enforced; names are informational.
 2. `masking.json` (optional): copy `masking.example.json`. It contains tokens, header rules, `custom_patterns`, `custom_detector` and these **policies**:
 
 | Policy | Default | Options |
@@ -256,7 +264,10 @@ python sanitize.py run "C:\Work\Incoming" --justification "Masked per ticket <id
        [--masking-config masking.json] [--config labels.json] [--pdf-password-prompt] [--timeout 600] [--debug]
 ```
 
-- `--classification public` (the default) gives `<name>_Public<ext>` with AMEX Public. `keep` gives `<name>_Masked<ext>`, which stays AMEX Restricted (masked but not downgraded), for when the Public label isn't permitted yet.
+- Source files may have any configured label: **Restricted, Internal or Public**. All of them are masked.
+- `--classification public` (the default) gives `<name>_Public<ext>` with AMEX Public. A file that is already Public keeps its label; no label change and no justification prompt in Purview.
+- `internal` gives `<name>_Internal<ext>` with AMEX Internal.
+- `keep` gives `<name>_Masked<ext>` with the file's own label (Restricted stays Restricted), for when a downgrade isn't permitted yet.
 - `--export-pdf` also writes `<name>_Public.pdf` from the sanitized Office file.
 - Statuses in the summary and report:
   - **OK**: published and labeled
@@ -266,7 +277,10 @@ python sanitize.py run "C:\Work\Incoming" --justification "Masked per ticket <id
 - Exit codes: `0` all OK, `1` a failure, `2` some files blocked or needing a label, `130` canceled.
 - Redacted PDFs need a label: use the Purview client (File Explorer → Sensitivity), SharePoint/OneDrive, or produce them with `--export-pdf` instead.
 
-`relabel.py` (label change without masking) works as before: `python relabel.py inspect|relabel …`.
+`relabel.py` (label change without masking): `python relabel.py relabel <paths> --justification "…" [--target public|internal]`.
+- Restricted files get the target label (`_Public` or `_Internal`).
+- Files that already have **Internal or Public** are reported as **SKIPPED**, because your masker can read them as they are; no copy is made.
+- Files with any other label fail with the IDs found.
 
 ## 8. Permission and configuration messages
 

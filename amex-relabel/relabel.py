@@ -52,6 +52,7 @@ RUN_CONFIG = {
     "paths": [],                   # Files and/or folders, e.g. [r"C:\Work\Book.xlsx", r"C:\Work\Docs"]
     "recursive": False,            # Include subfolders of the folders above
     "justification": "",           # Shown in the Purview audit log for the downgrade
+    "target": "public",            # Label for Restricted files: "public" or "internal" (if configured)
     "output_dir": "",              # Empty: next to each source file
     "timeout_seconds": 300,        # Per file
     "allow_encrypted_output": False,
@@ -97,6 +98,10 @@ log = logging.getLogger("relabel")
 
 class RelabelError(Exception):
     """An expected failure with a message meant for the user."""
+
+
+class AlreadyMaskable(RelabelError):
+    """The file already has a label the masking app can process (e.g. Public or Internal). Nothing to do."""
 
 
 class OfficeError(RelabelError):
@@ -199,21 +204,30 @@ class Label:
     name: str
     label_id: str
     site_id: str
+    other_label_ids: tuple = ()  # Optional extra IDs that also count as this label (recognition only).
 
     @classmethod
     def from_record(cls, record, context):
         if not isinstance(record, dict):
             raise RelabelError(f"{context} is missing.")
         name = record.get("name")
+        others = record.get("other_label_ids") or ()
+        if isinstance(others, str) or not isinstance(others, (list, tuple)):
+            raise RelabelError(f"{context}: other_label_ids must be a list of GUIDs.")
         return cls(
             name.strip() if isinstance(name, str) else "",
             required_guid(record.get("label_id"), "LabelId (label ID)", context),
             required_guid(record.get("site_id"), "SiteId (tenant ID)", context),
+            tuple(required_guid(value, "other_label_ids entry", context) for value in others),
         )
 
+    @property
+    def ids(self):
+        return {self.label_id, *self.other_label_ids}
+
     def matches(self, other):
-        """Labels are compared by label ID and tenant ID only. Display names are not enforced."""
-        return (self.label_id, self.site_id) == (other.label_id, other.site_id)
+        """Labels are compared by label ID(s) and tenant ID only. Display names are not enforced."""
+        return self.site_id == other.site_id and bool(self.ids & other.ids)
 
     def describe(self):
         return f"{self.name or '(no name returned)'} [label {self.label_id}, tenant {self.site_id}]"
@@ -225,15 +239,64 @@ def warn_if_name_differs(found, configured):
                     "Only the IDs are enforced.", found.name, configured.name)
 
 
-def validate_profile(restricted, public):
-    if restricted.site_id != public.site_id:
-        raise RelabelError("The Restricted and Public labels must use the same tenant ID (site_id).")
-    if restricted.label_id == public.label_id:
-        raise RelabelError("The Restricted and Public labels must have different label IDs.")
+def validate_profile(restricted, public, internal=None):
+    labels = [("Restricted", restricted), ("Public", public)] + ([("Internal", internal)] if internal else [])
+    if len({label.site_id for _, label in labels}) != 1:
+        raise RelabelError("The " + ", ".join(n for n, _ in labels) +
+                           " labels must use the same tenant ID (site_id).")
+    for index, (name, label) in enumerate(labels):
+        for other_name, other in labels[index + 1:]:
+            if label.ids & other.ids:
+                raise RelabelError(f"The {name} and {other_name} labels must have different label IDs.")
     return restricted, public
 
 
-def load_profile(path=None):
+# Labels whose files the downstream masking app can already read: no relabel is needed for them.
+MASKABLE_KINDS = ("internal", "public")
+
+
+@dataclass(frozen=True)
+class LabelSet:
+    """The configured labels. They share one tenant ID; each has its own label ID."""
+    restricted: Label
+    public: Label
+    internal: Label = None
+
+    def items(self):
+        pairs = [("restricted", self.restricted), ("internal", self.internal), ("public", self.public)]
+        return [(kind, label) for kind, label in pairs if label is not None]
+
+    def kind_of(self, label):
+        """'restricted' | 'internal' | 'public' for a label read from a file, or None if it isn't configured."""
+        if label is None:
+            return None
+        for kind, configured in self.items():
+            if label.matches(configured):
+                return kind
+        return None
+
+    def get(self, kind):
+        label = dict(self.items()).get(kind)
+        if label is None:
+            raise RelabelError(f"The {kind.capitalize()} label is not configured in labels.json.")
+        return label
+
+    def maskable(self):
+        return [label for kind, label in self.items() if kind in MASKABLE_KINDS]
+
+
+def _optional_label(record, context):
+    """The Internal label is optional: missing or still a placeholder means not configured."""
+    if record is None:
+        return None
+    if isinstance(record, dict) and str(record.get("label_id", "")).startswith("REPLACE"):
+        log.info("%s still has placeholder GUIDs; it is ignored.", context)
+        return None
+    return Label.from_record(record, context)
+
+
+def load_labels(path=None):
+    """Read labels.json: restricted and public (required), internal (optional)."""
     path = Path(path) if path else PROFILE
     try:
         record = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -247,12 +310,19 @@ def load_profile(path=None):
     if not isinstance(record, dict):
         raise RelabelError(f"Expected a JSON object in {path}.")
     try:
-        return validate_profile(
-            Label.from_record(record.get("restricted"), "The Restricted label configuration"),
-            Label.from_record(record.get("public"), "The Public label configuration"),
-        )
+        restricted = Label.from_record(record.get("restricted"), "The Restricted label configuration")
+        public = Label.from_record(record.get("public"), "The Public label configuration")
+        internal = _optional_label(record.get("internal"), "The Internal label configuration")
+        validate_profile(restricted, public, internal)
+        return LabelSet(restricted, public, internal)
     except RelabelError as error:
         raise RelabelError(f"Check {path}. {error}") from error
+
+
+def load_profile(path=None):
+    """Version 2 interface: (restricted, public)."""
+    labels = load_labels(path)
+    return labels.restricted, labels.public
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +358,7 @@ def expand_paths(values, recursive=False):
             found = sorted(
                 p.resolve() for p in raw.glob(pattern)
                 if p.is_file() and p.suffix.lower() in FORMATS and not p.name.startswith("~$")
-                and not p.stem.endswith(("_Public", "_Masked"))  # Skip outputs of earlier runs.
+                and not p.stem.endswith(("_Public", "_Internal", "_Masked"))  # Skip outputs of earlier runs.
             )
             if not found:
                 errors[str(value)] = f"No Excel, Word or PDF files in folder: {raw.resolve()}"
@@ -757,7 +827,7 @@ def inspect_task(office_app, path):
     return task
 
 
-def relabel_task(office_app, staging_file, restricted, public, justification):
+def relabel_task(office_app, staging_file, restricted, public, justification, maskable=()):
     def task(app, backend):
         document = open_document(office_app, app, staging_file, False, backend.missing)
         try:
@@ -766,7 +836,11 @@ def relabel_task(office_app, staging_file, restricted, public, justification):
                                    "Check your permissions for this file.")
             before = read_label(document, "The source file's sensitivity label")
             if before.matches(public):
-                raise RelabelError("The file already has the Public label. Nothing to do.")
+                raise AlreadyMaskable(f"The file already has the {public.name or 'target'} label. Nothing to do.")
+            for label in maskable:
+                if before.matches(label):
+                    raise AlreadyMaskable(f"The file has the {label.name or 'configured'} label, which your masking "
+                                          "app can already process. No copy was made.")
             if not before.matches(restricted):
                 raise RelabelError(
                     f"Expected the configured Restricted label, but {office_app.name} reports {before.describe()}. "
@@ -813,8 +887,13 @@ def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
 
 
 def relabel(source, restricted, public, justification, *, output_dir=None, staging_dir=None,
-            timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_office=run_in_office):
-    """Relabel a staging copy, verify it, and publish <stem>_Public<ext>. Returns an audit report."""
+            timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_office=run_in_office,
+            maskable=(), output_tag="Public"):
+    """Relabel a staging copy to `public` (the target label), verify it, and publish <stem>_<tag><ext>.
+
+    Files that already have the target label or one of the `maskable` labels raise AlreadyMaskable.
+    Returns an audit report.
+    """
     office_app = office_app_for(source)  # Raises with guidance for PDFs.
     justification = (justification or "").strip()
     if not justification:
@@ -822,7 +901,7 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     output_dir = Path(output_dir) if output_dir else source.parent
     if not output_dir.is_dir():
         raise RelabelError(f"Output folder does not exist: {output_dir}")
-    destination = output_dir / f"{source.stem}_Public{source.suffix}"
+    destination = output_dir / f"{source.stem}_{output_tag}{source.suffix}"
     if os.path.lexists(destination):
         raise RelabelError(f"Output already exists: {destination}")
 
@@ -836,7 +915,7 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     try:
         shutil.copy2(source, staging_file)
         log.info("Staging copy: %s", staging_file)
-        task = relabel_task(office_app, str(staging_file), restricted, public, justification)
+        task = relabel_task(office_app, str(staging_file), restricted, public, justification, tuple(maskable))
         result = run_office(task, office_app, timeout)
         before = Label.from_record(result.get("before"), "The label before the change")
         after = Label.from_record(result.get("after"), "The saved copy's label")
@@ -906,6 +985,9 @@ def relabel_many(sources, restricted, public, justification, **options):
         try:
             report = relabel(source, restricted, public, justification, **options)
             results.append({"source": str(source), "status": "ok", "report": report})
+        except AlreadyMaskable as error:
+            log.info("%s: %s", source.name, error)
+            results.append({"source": str(source), "status": "skipped", "message": str(error)})
         except RelabelError as error:
             log.error("%s: %s", source.name, error)
             results.append({"source": str(source), "status": "failed", "message": str(error)})
@@ -961,10 +1043,12 @@ def build_parser():
         command.add_argument("paths", nargs="+", help="Excel, Word or PDF files, or folders")
         command.add_argument("--recursive", action="store_true", help="Include subfolders")
         command.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per file")
+        command.add_argument("--config", help="Path to labels.json (default: next to this script)")
     relabel_cmd.add_argument("--justification")
     relabel_cmd.add_argument("--output-dir")
     relabel_cmd.add_argument("--staging-dir")
-    relabel_cmd.add_argument("--config", help="Path to labels.json (default: next to this script)")
+    relabel_cmd.add_argument("--target", choices=["public", "internal"], default="public",
+                             help="Label to give Restricted files (default: public)")
     relabel_cmd.add_argument("--allow-encrypted-output", action="store_true",
                              help="Publish even if the Public copy is still encrypted")
     return parser
@@ -996,16 +1080,20 @@ def _args_from_run_config():
         output_dir=RUN_CONFIG.get("output_dir") or None,
         staging_dir=None,
         config=None,
+        target=(RUN_CONFIG.get("target") or "public").strip().lower(),
         timeout=int(RUN_CONFIG.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS),
         allow_encrypted_output=bool(RUN_CONFIG.get("allow_encrypted_output")),
         debug=False,
     )
 
 
-def _print_inspection(report):
+def _print_inspection(report, labels=None):
     print(f"\n{report['path']}")
     print(f"  Type:       {report['type']}")
     label = report["label"]
+    if label and labels is not None:
+        kind = labels.kind_of(Label.from_record(label, "The file's label"))
+        print(f"  Configured: {kind.capitalize() if kind else 'NOT one of the labels in labels.json'}")
     if not report["label_readable"]:
         print("  Label:      not readable here (no supported Python/COM API for PDF labels; "
               "check it in Edge or with the Purview File Explorer labeler)")
@@ -1018,13 +1106,23 @@ def _print_inspection(report):
     print(f"  File state: {CONTAINER_TEXT[report['container']]}")
 
 
-def run_inspect(paths, timeout):
+def _labels_if_configured(path=None):
+    """For 'inspect': show which configured label a file has, if labels.json is usable."""
+    try:
+        return load_labels(path)
+    except RelabelError as error:
+        log.debug("labels.json not used for inspect: %s", error)
+        return None
+
+
+def run_inspect(paths, timeout, config=None):
     failures = 0
+    labels = _labels_if_configured(config)
     for path in paths:
         try:
             if path.suffix.lower() not in PDF_FORMATS:
                 require_windows()
-            _print_inspection(inspect(path, timeout=timeout))
+            _print_inspection(inspect(path, timeout=timeout), labels)
         except (RelabelError, OSError) as error:
             failures += 1
             log.error("%s: %s", path.name, error)
@@ -1035,16 +1133,22 @@ def run_relabel(paths, args):
     office_files = [p for p in paths if p.suffix.lower() not in PDF_FORMATS]
     if office_files:
         require_windows()
-        restricted, public = load_profile(args.config)
+        labels = load_labels(args.config)
+        target_kind = getattr(args, "target", "public") or "public"
+        target = labels.get(target_kind)
+        maskable = [label for label in labels.maskable() if not label.matches(target)]
+        restricted, public = labels.restricted, target
         justification = args.justification or input("Justification for the label change: ")
         if not justification.strip():
             raise RelabelError("Enter the justification for the label change.")
     else:
         restricted = public = justification = None
+        maskable, target_kind = [], "public"
     results = relabel_many(
         paths, restricted, public, justification,
         output_dir=args.output_dir, staging_dir=args.staging_dir, timeout=args.timeout,
         allow_encrypted_output=args.allow_encrypted_output,
+        maskable=maskable, output_tag=target_kind.capitalize(),
     )
     report_path = write_report({"tool_version": TOOL_VERSION, "results": results})
 
@@ -1057,12 +1161,14 @@ def run_relabel(paths, args):
                   f"({'not encrypted' if report['output_container'] == 'zip' else 'STILL ENCRYPTED'})")
         elif result["status"] == "manual":
             print(f"  MANUAL  {name} ({CONTAINER_TEXT[result['container']]})")
+        elif result["status"] == "skipped":
+            print(f"  SKIPPED {name}: {result['message']}")
         else:
             print(f"  FAILED  {name}: {result['message'].splitlines()[0]}")
     if any(r["status"] == "manual" for r in results):
         print("\n" + PDF_GUIDANCE)
     if any(r["status"] == "ok" for r in results):
-        print("\nReminder: Public copies are unencrypted and still contain PII until your masking app has run.")
+        print("\nReminder: relabeled copies are unencrypted and still contain PII until your masking app has run.")
     print(f"\nAudit report: {report_path}")
     if any(r["status"] == "failed" for r in results):
         return 1
@@ -1083,7 +1189,7 @@ def main(argv=None):
         if not paths:
             raise RelabelError("No files to process.")
         if args.mode == "inspect":
-            code = run_inspect(paths, args.timeout)
+            code = run_inspect(paths, args.timeout, getattr(args, "config", None))
         else:
             code = run_relabel(paths, args)
         return 1 if errors else code

@@ -19,6 +19,7 @@ import relabel  # noqa: E402
 RESTRICTED = relabel.Label("AMEX Restricted", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
                            "cccccccc-cccc-4ccc-cccc-cccccccccccc")
 PUBLIC = relabel.Label("AMEX Public", "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", RESTRICTED.site_id)
+INTERNAL = relabel.Label("AMEX Internal", "dddddddd-dddd-4ddd-dddd-dddddddddddd", RESTRICTED.site_id)
 ENCRYPTED_BYTES = relabel.OLE_MAGIC + b"synthetic encrypted restricted file"
 PLAIN_BYTES = relabel.ZIP_MAGIC + b"synthetic unencrypted file"
 PDF_PLAIN = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
@@ -102,8 +103,8 @@ class FakeDocument:
     def Save(self):
         assert not self.ReadOnly
         self.office.labels[self.path] = self.label
-        public = self.label is not None and self.label.matches(PUBLIC)
-        encrypted = not public or self.office.public_stays_encrypted
+        maskable = self.label is not None and (self.label.matches(PUBLIC) or self.label.matches(INTERNAL))
+        encrypted = not maskable or self.office.public_stays_encrypted
         Path(self.path).write_bytes(ENCRYPTED_BYTES if encrypted else PLAIN_BYTES)
         self.Saved = True
 
@@ -261,8 +262,30 @@ class RelabelFlowTests(Base):
 
     def test_already_public(self):
         self.office.default_label = PUBLIC
-        with self.assertRaisesRegex(relabel.RelabelError, "already has the Public label"):
+        with self.assertRaisesRegex(relabel.RelabelError, "already has the AMEX Public label"):
             self.relabel()
+        self.assert_only_source_left()
+
+    def test_internal_file_is_skipped_because_the_masker_can_read_it(self):
+        self.office.default_label = INTERNAL
+        with self.assertRaisesRegex(relabel.AlreadyMaskable, "AMEX Internal label, which your masking app"):
+            self.relabel(maskable=[INTERNAL])
+        self.assert_only_source_left()
+
+    def test_restricted_to_internal_target(self):
+        report = relabel.relabel(self.source, RESTRICTED, INTERNAL, "Approved", staging_dir=self.staging,
+                                 run_office=self.run_office, maskable=[PUBLIC], output_tag="Internal")
+        output = self.folder / f"{self.source.stem}_Internal{self.suffix}"
+        self.assertEqual(report["output"], str(output))
+        self.assertEqual(report["label_after"]["label_id"], INTERNAL.label_id)
+        self.assertEqual(report["label_after"]["site_id"], RESTRICTED.site_id)
+        self.assertEqual(output.read_bytes(), PLAIN_BYTES)
+
+    def test_public_file_is_skipped_when_target_is_internal(self):
+        self.office.default_label = PUBLIC
+        with self.assertRaises(relabel.AlreadyMaskable):
+            relabel.relabel(self.source, RESTRICTED, INTERNAL, "Approved", staging_dir=self.staging,
+                            run_office=self.run_office, maskable=[PUBLIC], output_tag="Internal")
         self.assert_only_source_left()
 
     def test_unlabeled_file(self):
@@ -419,9 +442,9 @@ class BatchTests(Base):
                 [self.source, already, word, pdf], RESTRICTED, PUBLIC, "Approved",
                 staging_dir=self.staging, run_office=self.run_office)
         statuses = [(Path(r["source"]).name, r["status"]) for r in results]
-        self.assertEqual(statuses, [(self.source.name, "ok"), ("Done.xlsx", "failed"),
+        self.assertEqual(statuses, [(self.source.name, "ok"), ("Done.xlsx", "skipped"),
                                     ("Letter.docx", "ok"), ("Scan.pdf", "manual")])
-        self.assertIn("already has the Public label", results[1]["message"])
+        self.assertIn("already has the AMEX Public label", results[1]["message"])
         self.assertTrue((self.folder / "Letter_Public.docx").is_file())
         self.assertEqual(results[3]["container"], "pdf-protected")
 
@@ -574,6 +597,50 @@ class HelperTests(Base):
         with self.assertRaisesRegex(relabel.RelabelError, "different label IDs"):
             relabel.validate_profile(RESTRICTED, RESTRICTED)
 
+    def write_profile(self, **labels):
+        profile = self.folder / "labels.json"
+        profile.write_text(json.dumps({k: (asdict(v) if isinstance(v, relabel.Label) else v)
+                                       for k, v in labels.items()}), encoding="utf-8")
+        return profile
+
+    def test_load_labels_with_internal(self):
+        labels = relabel.load_labels(self.write_profile(restricted=RESTRICTED, internal=INTERNAL, public=PUBLIC))
+        self.assertEqual(labels.internal, INTERNAL)
+        self.assertEqual(labels.kind_of(RESTRICTED), "restricted")
+        self.assertEqual(labels.kind_of(INTERNAL), "internal")
+        self.assertEqual(labels.kind_of(PUBLIC), "public")
+        self.assertIsNone(labels.kind_of(relabel.Label("x", "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee", RESTRICTED.site_id)))
+        self.assertEqual(labels.maskable(), [INTERNAL, PUBLIC])
+        self.assertEqual(relabel.load_profile(self.folder / "labels.json"), (RESTRICTED, PUBLIC))
+
+    def test_internal_is_optional_and_placeholders_are_ignored(self):
+        self.assertIsNone(relabel.load_labels(self.write_profile(restricted=RESTRICTED, public=PUBLIC)).internal)
+        placeholder = {"name": "AMEX Internal", "label_id": "REPLACE_WITH_INTERNAL_LABEL_GUID",
+                       "site_id": "REPLACE_WITH_TENANT_GUID"}
+        labels = relabel.load_labels(self.write_profile(restricted=RESTRICTED, internal=placeholder, public=PUBLIC))
+        self.assertIsNone(labels.internal)
+        with self.assertRaisesRegex(relabel.RelabelError, "not configured"):
+            labels.get("internal")
+
+    def test_internal_must_share_tenant_and_have_its_own_id(self):
+        same_id = relabel.Label("AMEX Internal", PUBLIC.label_id, PUBLIC.site_id)
+        with self.assertRaisesRegex(relabel.RelabelError, "Internal labels must have different label IDs"):
+            relabel.load_labels(self.write_profile(restricted=RESTRICTED, internal=same_id, public=PUBLIC))
+        other_tenant = relabel.Label("AMEX Internal", INTERNAL.label_id, "ffffffff-ffff-4fff-ffff-ffffffffffff")
+        with self.assertRaisesRegex(relabel.RelabelError, "same tenant"):
+            relabel.load_labels(self.write_profile(restricted=RESTRICTED, internal=other_tenant, public=PUBLIC))
+
+    def test_other_label_ids_are_recognized(self):
+        extra = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee"
+        record = dict(asdict(RESTRICTED), other_label_ids=[extra])
+        labels = relabel.load_labels(self.write_profile(restricted=record, public=PUBLIC))
+        from_file = relabel.Label("AMEX Restricted", extra, RESTRICTED.site_id)
+        self.assertEqual(labels.kind_of(from_file), "restricted")
+        self.assertTrue(from_file.matches(labels.restricted))
+        with self.assertRaisesRegex(relabel.RelabelError, "list of GUIDs"):
+            relabel.load_labels(self.write_profile(restricted=dict(asdict(RESTRICTED), other_label_ids=extra),
+                                                   public=PUBLIC))
+
     def test_missing_profile(self):
         with self.assertRaisesRegex(relabel.RelabelError, "Label configuration file is missing"):
             relabel.load_profile(self.folder / "labels.json")
@@ -610,15 +677,33 @@ class MainTests(Base):
         run.assert_called_once()
 
     def test_relabel_command(self):
-        with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
                 patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
             code = relabel.main(["relabel", str(self.source), "--justification", "Approved"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_args.args[3], "Approved")
 
+    def test_relabel_command_with_internal_target(self):
+        labels = relabel.LabelSet(RESTRICTED, PUBLIC, INTERNAL)
+        with patch.object(relabel, "load_labels", return_value=labels), \
+                patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
+            code = relabel.main(["relabel", str(self.source), "--justification", "Approved", "--target", "internal"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.args[2], INTERNAL)
+        self.assertEqual(run.call_args.kwargs["output_tag"], "Internal")
+        self.assertEqual(run.call_args.kwargs["maskable"], [PUBLIC])
+
+    def test_skipped_files_do_not_fail_the_run(self):
+        labels = relabel.LabelSet(RESTRICTED, PUBLIC, INTERNAL)
+        with patch.object(relabel, "load_labels", return_value=labels), \
+                patch.object(relabel, "relabel", side_effect=relabel.AlreadyMaskable("already Internal")):
+            code = relabel.main(["relabel", str(self.source), "--justification", "Approved"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.write_report.call_args.args[0]["results"][0]["status"], "skipped")
+
     def test_folder_with_pdf_returns_manual_exit_code(self):
         (self.folder / "Scan.pdf").write_bytes(PDF_PURVIEW)
-        with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
                 patch.object(relabel, "relabel", side_effect=self.fake_report):
             code = relabel.main(["relabel", str(self.folder), "--justification", "Approved"])
         self.assertEqual(code, 2)
@@ -628,7 +713,7 @@ class MainTests(Base):
     def test_pdf_only_relabel_needs_no_config(self):
         pdf = self.folder / "Scan.pdf"
         pdf.write_bytes(PDF_PLAIN)
-        with patch.object(relabel, "load_profile", side_effect=AssertionError("not needed")):
+        with patch.object(relabel, "load_labels", side_effect=AssertionError("not needed")):
             self.assertEqual(relabel.main(["relabel", str(pdf)]), 2)
 
     def test_inspect_pdf_and_office_together(self):
@@ -652,11 +737,11 @@ class MainTests(Base):
             self.assertEqual(relabel.main([]), 0)
 
     def test_failure_returns_1(self):
-        with patch.object(relabel, "load_profile", side_effect=relabel.RelabelError("bad config")):
+        with patch.object(relabel, "load_labels", side_effect=relabel.RelabelError("bad config")):
             self.assertEqual(relabel.main(["relabel", str(self.source), "--justification", "x"]), 1)
 
     def test_bad_path_returns_1_but_processes_others(self):
-        with patch.object(relabel, "load_profile", return_value=(RESTRICTED, PUBLIC)), \
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
                 patch.object(relabel, "relabel", side_effect=self.fake_report) as run:
             code = relabel.main(["relabel", str(self.source), str(self.folder / "nope.docx"),
                                  "--justification", "x"])

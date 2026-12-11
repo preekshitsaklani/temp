@@ -62,7 +62,8 @@ RUN_CONFIG = {
     "paths": [],                 # Files and/or folders
     "recursive": False,
     "justification": "",         # Recorded with the label downgrade
-    "classification": "public",  # "public": apply AMEX Public after validation; "keep": stay Restricted
+    "classification": "public",  # After validation: "public" (AMEX Public), "internal" (AMEX Internal), or
+                                 # "keep" (the file keeps its own label: Restricted stays Restricted)
     "masking_config": "",        # Empty: masking.json next to this script if present, else built-in rules
     "output_dir": "",            # Empty: next to each source file
     "export_pdf": False,         # Also save a PDF of each sanitized Word/Excel file
@@ -118,9 +119,9 @@ def export_pdf(office_app, document, path, missing):
                                      missing, missing, False)
 
 
-def sanitize_task(office_app, staging_file, restricted, public, justification, rules, classification,
-                  pdf_path=None):
-    target = public if classification == "public" else restricted
+def sanitize_task(office_app, staging_file, sources, target, justification, rules, pdf_path=None):
+    """sources: labels a file may have (Restricted, Internal, Public). target: label to apply after
+    validation, or None to keep the file's own label."""
 
     def task(app, backend):
         engine = engine_for(office_app, rules)
@@ -133,10 +134,12 @@ def sanitize_task(office_app, staging_file, restricted, public, justification, r
                 raise BlockedError(f"{office_app.name} opened the file read-only: your usage rights don't include "
                                    "Edit/Save for it. Ask the owner or your Purview administrator for edit rights.")
             before = read_label(document, "The source file's sensitivity label")
-            if not before.matches(restricted):
-                raise RelabelError(f"Expected the configured Restricted label, but {office_app.name} reports "
+            configured = next((label for label in sources if before.matches(label)), None)
+            if configured is None:
+                names = ", ".join(label.name or label.label_id for label in sources)
+                raise RelabelError(f"Expected one of the configured labels ({names}), but {office_app.name} reports "
                                    f"{before.describe()}. Check labels.json or run 'inspect'.")
-            warn_if_name_differs(before, restricted)
+            warn_if_name_differs(before, configured)
             try:
                 engine.preflight(document)
             except Blocked as error:
@@ -157,10 +160,10 @@ def sanitize_task(office_app, staging_file, restricted, public, justification, r
             result["warnings"] += warnings
             if problems:
                 raise ValidationFailed("masking", problems)
-            if classification == "public":
-                log.info("Validation passed. Requesting label change: %s -> %s", before.describe(), public.describe())
-                apply_label(document, public, justification)
-                wait_for_label(document, public, backend.pump, core.LABEL_CONFIRM_SECONDS)
+            if target is not None and not before.matches(target):
+                log.info("Validation passed. Requesting label change: %s -> %s", before.describe(), target.describe())
+                apply_label(document, target, justification)
+                wait_for_label(document, target, backend.pump, core.LABEL_CONFIRM_SECONDS)
                 document.Save()
                 if not document.Saved:
                     raise RelabelError(f"{office_app.name} did not confirm that the labeled copy was saved.")
@@ -172,10 +175,11 @@ def sanitize_task(office_app, staging_file, restricted, public, justification, r
         document = open_document(office_app, app, staging_file, True, backend.missing)
         try:
             after = read_label(document, "The reopened copy's sensitivity label")
-            if not after.matches(target):
+            expected = target or configured
+            if not after.matches(expected):
                 raise RelabelError(f"After saving and reopening, {office_app.name} reports {after.describe()}, "
-                                   f"not the expected {classification} label.")
-            warn_if_name_differs(after, target)
+                                   f"not the expected label {expected.describe()}.")
+            warn_if_name_differs(after, expected)
             problems, _ = engine.validate(document)
             if problems:
                 raise ValidationFailed("labeling", problems)
@@ -208,21 +212,36 @@ def _staging(staging_dir, suffix):
     return folder / f"sanitize-{uuid.uuid4().hex}{suffix}"
 
 
+def resolve_target(classification, restricted, public, internal=None):
+    """Label to apply after validation: AMEX Public, AMEX Internal, or None ('keep' the file's label)."""
+    if classification == "keep":
+        return None
+    if classification == "public":
+        return public
+    if classification == "internal":
+        if internal is None:
+            raise RelabelError("classification 'internal' needs the Internal label in labels.json.")
+        return internal
+    raise RelabelError(f"Unknown classification {classification!r}: use public, internal or keep.")
+
+
 def sanitize_office(source, state, restricted, public, justification, rules, *, classification="public",
-                    output_dir=None, staging_dir=None, timeout=core.DEFAULT_TIMEOUT_SECONDS,
+                    internal=None, output_dir=None, staging_dir=None, timeout=core.DEFAULT_TIMEOUT_SECONDS,
                     export_pdf_copy=False, allow_encrypted_output=False, run_office=core.run_in_office):
     office_app = EXCEL if state.family == "excel" else WORD
     if state.protection == "password":
         raise BlockedError("The file is encrypted with a password (not a sensitivity label). Remove the password "
                            "in Office (File > Info > Protect) if you're allowed to, or ask the owner.")
+    target = resolve_target(classification, restricted, public, internal)
+    sources = [label for label in (restricted, internal, public) if label is not None]
     justification = (justification or "").strip()
-    if classification == "public" and not justification:
+    if target is not None and not justification:
         raise RelabelError("Enter the justification for the label change.")
-    tag = "Public" if classification == "public" else "Masked"
+    tag = classification.capitalize() if target is not None else "Masked"
     destination = _destination(source, output_dir, tag)
     pdf_destination = _destination(source, output_dir, tag, ".pdf") if export_pdf_copy else None
-    if pdf_destination and classification != "public":
-        raise RelabelError("PDF export is only offered for Public outputs.")
+    if pdf_destination and target is None:
+        raise RelabelError("PDF export is only offered for Public or Internal outputs.")
 
     started = datetime.now(timezone.utc)
     source_hash = core.sha256(source)
@@ -232,8 +251,8 @@ def sanitize_office(source, state, restricted, public, justification, rules, *, 
     try:
         shutil.copy2(source, staging_file)
         log.info("Staging copy: %s", staging_file)
-        task = sanitize_task(office_app, str(staging_file), restricted, public, justification, rules,
-                             classification, str(staging_pdf) if staging_pdf else None)
+        task = sanitize_task(office_app, str(staging_file), sources, target, justification, rules,
+                             str(staging_pdf) if staging_pdf else None)
         result = run_office(task, office_app, timeout)
         output_state = detect.identify(staging_file)
 
@@ -243,17 +262,17 @@ def sanitize_office(source, state, restricted, public, justification, rules, *, 
             problems = package_scan.summarize(package, rules)
             if problems:
                 raise ValidationFailed("the package scan", problems)
-        elif classification == "public":
-            message = (f"{office_app.name} applied the Public label, but the saved file is still encrypted. Either "
-                       "the Public label applies encryption, or your account lacks the right to remove it "
-                       "(Full Control/OWNER). Ask your Purview administrator.")
+        elif target is not None:
+            message = (f"{office_app.name} applied the {target.name or classification} label, but the saved file is "
+                       "still encrypted. Either that label applies encryption, or your account lacks the right to "
+                       "remove it (Full Control/OWNER). Ask your Purview administrator.")
             if not allow_encrypted_output:
                 raise RelabelError(message + " Nothing was published.")
             result["warnings"].append(message)
 
         pdf_result = None
         if staging_pdf:
-            pdf_result = _check_exported_pdf(staging_pdf, rules, public)
+            pdf_result = _check_exported_pdf(staging_pdf, rules, target)
 
         core.publish(staging_file, destination)
         published.append(destination)
@@ -291,7 +310,7 @@ def sanitize_office(source, state, restricted, public, justification, rules, *, 
         "output_state": output_state.to_dict(),
         "label_before": result["before"],
         "label_after": result["after"],
-        "justification": justification if classification == "public" else "",
+        "justification": justification if target is not None else "",
         "masked": result["mask"]["masked"],
         "actions": result["mask"]["actions"],
         "warnings": result["mask"]["warnings"] + result["warnings"],
@@ -368,8 +387,8 @@ def sanitize_pdf_file(source, state, rules, *, output_dir=None, staging_dir=None
 # ---------------------------------------------------------------------------
 # Many files
 # ---------------------------------------------------------------------------
-def process(paths, rules, restricted, public, justification, *, classification="public", pdf_passwords=None,
-            **options):
+def process(paths, rules, restricted, public, justification, *, classification="public", internal=None,
+            pdf_passwords=None, **options):
     """Returns one result per file: status ok | needs-label | blocked | failed."""
     results = []
     pdf_passwords = pdf_passwords or {}
@@ -390,7 +409,7 @@ def process(paths, rules, restricted, public, justification, *, classification="
                 entry["status"] = "needs-label"
             else:
                 entry["report"] = sanitize_office(source, state, restricted, public, justification, rules,
-                                                  classification=classification, **options)
+                                                  classification=classification, internal=internal, **options)
                 entry["status"] = "ok"
         except BlockedError as error:
             log.warning("%s: BLOCKED: %s", source.name, error)
@@ -411,8 +430,8 @@ def process(paths, rules, restricted, public, justification, *, classification="
     return results
 
 
-def inspect_paths(paths, timeout):
-    """Read-only overview: format, protection, label (Office files only)."""
+def inspect_paths(paths, timeout, labels=None):
+    """Read-only overview: format, protection, label (Office files only) and which configured label it is."""
     rows = []
     for path in paths:
         state = detect.identify(path)
@@ -422,6 +441,8 @@ def inspect_paths(paths, timeout):
             try:
                 core.require_windows()
                 row["label"] = core.inspect(path, timeout=timeout)["label"]
+                if row["label"] and labels is not None:
+                    row["configured_as"] = labels.kind_of(core.Label.from_record(row["label"], "The file's label"))
             except (RelabelError, OSError) as error:
                 row["problem"] = str(error)
         rows.append(row)
@@ -441,10 +462,11 @@ def build_parser():
         command.add_argument("paths", nargs="+")
         command.add_argument("--recursive", action="store_true")
         command.add_argument("--timeout", type=int, default=RUN_CONFIG["timeout_seconds"])
+        command.add_argument("--config", help="labels.json (default: next to this script)")
     run_cmd.add_argument("--justification")
-    run_cmd.add_argument("--classification", choices=["public", "keep"], default="public")
+    run_cmd.add_argument("--classification", choices=["public", "internal", "keep"], default="public",
+                         help="Label after validation: public (default), internal, or keep the file's own label")
     run_cmd.add_argument("--masking-config", help="masking.json (default: next to this script, if present)")
-    run_cmd.add_argument("--config", help="labels.json (default: next to this script)")
     run_cmd.add_argument("--output-dir")
     run_cmd.add_argument("--staging-dir")
     run_cmd.add_argument("--export-pdf", action="store_true", help="Also save a PDF of each sanitized Office file")
@@ -496,16 +518,18 @@ def _ask_pdf_passwords(paths):
 def run(paths, args):
     rules = load_rules(args.masking_config)
     office = [p for p in paths if p.suffix.lower() != ".pdf"]
-    restricted = public = None
+    restricted = public = internal = None
     justification = args.justification
     if office:
         core.require_windows()
-        restricted, public = core.load_profile(args.config)
-        if args.classification == "public" and not (justification or "").strip():
+        labels = core.load_labels(args.config)
+        restricted, public, internal = labels.restricted, labels.public, labels.internal
+        resolve_target(args.classification, restricted, public, internal)  # Fail early if not configured.
+        if args.classification != "keep" and not (justification or "").strip():
             justification = input("Justification for the label change: ")
     passwords = _ask_pdf_passwords(paths) if args.pdf_password_prompt else {}
     results = process(paths, rules, restricted, public, justification, classification=args.classification,
-                      pdf_passwords=passwords, output_dir=args.output_dir, staging_dir=args.staging_dir,
+                      internal=internal, pdf_passwords=passwords, output_dir=args.output_dir, staging_dir=args.staging_dir,
                       timeout=args.timeout, export_pdf_copy=args.export_pdf,
                       allow_encrypted_output=args.allow_encrypted_output)
     report_path = core.write_report({"tool_version": TOOL_VERSION, "kind": "sanitize", "results": results})
@@ -541,6 +565,9 @@ def print_inspection(rows):
         if row["label"]:
             label = row["label"]
             print(f"  Label:      {label['name'] or '(no name)'}  id={label['label_id']}  tenant={label['site_id']}")
+            if "configured_as" in row:
+                kind = row["configured_as"]
+                print(f"  Configured: {kind.capitalize() if kind else 'NOT one of the labels in labels.json'}")
         elif state["family"] == "pdf":
             print("  Label:      not readable from Python (check in Edge or with the Purview client)")
         if row["problem"]:
@@ -561,7 +588,8 @@ def main(argv=None):
         if not paths:
             raise RelabelError("No files to process.")
         if args.mode == "inspect":
-            print_inspection(inspect_paths(paths, args.timeout))
+            labels = core._labels_if_configured(getattr(args, "config", None))
+            print_inspection(inspect_paths(paths, args.timeout, labels))
             code = 0
         else:
             code = run(paths, args)

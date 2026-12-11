@@ -17,7 +17,9 @@ import sanitize  # noqa: E402
 RESTRICTED = relabel.Label("AMEX Restricted", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
                            "cccccccc-cccc-4ccc-cccc-cccccccccccc")
 PUBLIC = relabel.Label("AMEX Public", "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", RESTRICTED.site_id)
-REGISTRY = {RESTRICTED.label_id: RESTRICTED, PUBLIC.label_id: PUBLIC}
+INTERNAL = relabel.Label("AMEX Internal", "dddddddd-dddd-4ddd-dddd-dddddddddddd", RESTRICTED.site_id)
+UNCONFIGURED = relabel.Label("Other", "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee", RESTRICTED.site_id)
+REGISTRY = {label.label_id: label for label in (RESTRICTED, PUBLIC, INTERNAL, UNCONFIGURED)}
 LABEL_PROPERTY = "MSIP_Label_aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa_Enabled"
 
 # Fictional values only (example.com, 555-01xx, 9xx SSN range, public test card numbers).
@@ -51,6 +53,7 @@ class PipelineCase(unittest.TestCase):
         options.setdefault("output_dir", self.out)
         options.setdefault("staging_dir", self.staging)
         options.setdefault("run_office", fx.fake_runner(app))
+        options.setdefault("internal", INTERNAL)
         results = sanitize.process([path], rules or PiiRules(), RESTRICTED, PUBLIC, "Masked per ticket 42",
                                    **options)
         return results[0]
@@ -247,13 +250,57 @@ class ExcelPipelineTests(PipelineCase):
 
         def factory(path):
             workbook = build_workbook(path)
-            workbook.label = PUBLIC
+            workbook.label = UNCONFIGURED
             return workbook
         self.register(factory)
         result = self.run_pipeline(source, "excel")
         self.assertEqual(result["status"], "failed")
-        self.assertIn("Expected the configured Restricted label", result["message"])
+        self.assertIn("Expected one of the configured labels", result["message"])
         self.assertEqual(self.staged_document().save_count, 0)
+
+    def test_internal_source_is_masked_then_relabeled_public(self):
+        source = self.source("Customers.xlsx")
+
+        def factory(path):
+            workbook = build_workbook(path)
+            workbook.label = INTERNAL  # Same tenant, different label ID.
+            return workbook
+        self.register(factory)
+        result = self.run_pipeline(source, "excel")
+        self.assertEqual(result["status"], "ok", result.get("message"))
+        self.assertEqual(result["report"]["label_before"]["label_id"], INTERNAL.label_id)
+        self.assertEqual(result["report"]["label_after"]["label_id"], PUBLIC.label_id)
+        self.assertEqual(self.staged_document().set_label_calls, [PUBLIC.label_id])
+
+    def test_public_source_is_masked_without_a_label_change(self):
+        source = self.source("Customers.xlsx")
+
+        def factory(path):
+            workbook = build_workbook(path)
+            workbook.label = PUBLIC
+            return workbook
+        self.register(factory)
+        result = self.run_pipeline(source, "excel")
+        self.assertEqual(result["status"], "ok", result.get("message"))
+        self.assertEqual(self.staged_document().set_label_calls, [])
+        self.assertEqual(result["report"]["label_after"]["label_id"], PUBLIC.label_id)
+        self.assertEqual(self.staged_document().Worksheets.Item(1).values[(2, 3)], "[EMAIL]")
+
+    def test_internal_classification(self):
+        source = self.source("Customers.xlsx")
+        self.register(build_workbook)
+        result = self.run_pipeline(source, "excel", classification="internal")
+        self.assertEqual(result["status"], "ok", result.get("message"))
+        self.assertTrue(result["report"]["output"].endswith("Customers_Internal.xlsx"))
+        self.assertEqual(result["report"]["label_after"]["label_id"], INTERNAL.label_id)
+        self.assertEqual(self.staged_document().set_label_calls, [INTERNAL.label_id])
+
+    def test_internal_classification_needs_the_internal_label(self):
+        source = self.source("Customers.xlsx")
+        self.register(build_workbook)
+        result = self.run_pipeline(source, "excel", classification="internal", internal=None)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("needs the Internal label", result["message"])
 
     def test_read_only_open_reports_missing_edit_right(self):
         source = self.source("Customers.xlsx")
