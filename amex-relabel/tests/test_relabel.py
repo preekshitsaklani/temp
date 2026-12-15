@@ -695,6 +695,9 @@ class MainTests(Base):
             patcher = patch.object(relabel, name, return_value=self.folder)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch.object(relabel, "preflight", return_value={"Excel": "16.0"})
+        self.preflight = patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.object(relabel, "write_report", return_value=self.folder / "r.json")
         self.write_report = patcher.start()
         self.addCleanup(patcher.stop)
@@ -861,6 +864,30 @@ class MainTests(Base):
         with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
                 patch.object(relabel, "relabel_many", return_value=[office_ok]), patch("builtins.print"):
             self.assertEqual(relabel.main(["relabel", str(self.source), "--justification", "x"]), 2)
+
+
+    def test_preflight_runs_once_per_needed_app_before_any_file(self):
+        word = self.folder / "Letter.docx"
+        word.write_bytes(ENCRYPTED_BYTES)
+        calls = []
+        self.preflight.side_effect = lambda apps, timeout: calls.append([a.name for a in apps]) or {}
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many", side_effect=lambda *a, **k: calls.append("batch") or []):
+            relabel.main(["relabel", str(self.source), str(word), "--justification", "x"])
+        self.assertEqual(calls, [["Excel", "Word"], "batch"])
+
+    def test_preflight_failure_stops_before_any_file(self):
+        self.preflight.side_effect = relabel.RelabelError("Checked before processing any file: no labeling")
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many") as many:
+            self.assertEqual(relabel.main(["relabel", str(self.source), "--justification", "x"]), 1)
+        many.assert_not_called()
+
+    def test_no_preflight_for_pdfs_only(self):
+        pdf = self.folder / "Scan.pdf"
+        pdf.write_bytes(PDF_PLAIN)
+        relabel.main(["relabel", str(pdf)])
+        self.preflight.assert_not_called()
 
 
 class OutputSuffixTests(Base):
@@ -1317,6 +1344,38 @@ class PdfPairingTests(Base):
         q4 = self.folder / "Batch" / "Q4"
         self.assertEqual(sorted(p.name for p in q4.iterdir()),
                          ["Report.docx", "Report.pdf", "Report_SB.docx", "Report_SB.pdf", "Scan.pdf"])
+
+
+class PreflightTests(Base):
+    def test_checks_labeling_on_a_blank_file_without_saving(self):
+        versions = relabel.preflight([relabel.EXCEL, relabel.WORD], run_office=self.run_office)
+        self.assertEqual(set(versions), {"Excel", "Word"})
+        self.assertEqual(self.office.started, ["Excel.Application", "Word.Application"])
+        self.assertEqual(len(self.office.quit_calls), 2)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [self.source.name])
+
+    def test_missing_sensitivity_label_api(self):
+        class NoLabelDocument:
+            @property
+            def SensitivityLabel(self):
+                raise FakeComError(0x80020006, "Unknown name.")
+
+            def Close(self, *args):
+                pass
+
+        def run_office(task, office_app, timeout):
+            app = SimpleNamespace(Version="15.0", Workbooks=SimpleNamespace(Add=NoLabelDocument),
+                                  Documents=SimpleNamespace(Add=NoLabelDocument))
+            return task(app, SimpleNamespace(missing=None))
+        with self.assertRaisesRegex(relabel.RelabelError, "Checked before processing any file: Excel"):
+            relabel.preflight([relabel.EXCEL], run_office=run_office)
+
+    def test_pywin32_missing_is_reported_once(self):
+        def backend_factory():
+            raise relabel.RelabelError("pywin32 is not installed for this Python interpreter")
+        run_office = functools.partial(relabel.run_in_office, backend_factory=backend_factory)
+        with self.assertRaisesRegex(relabel.RelabelError, "Checked before processing any file.*pywin32"):
+            relabel.preflight([relabel.WORD], run_office=run_office)
 
 
 if __name__ == "__main__":

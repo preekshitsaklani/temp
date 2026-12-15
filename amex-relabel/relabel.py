@@ -1125,6 +1125,37 @@ def relabel_task(office_app, staging_file, restricted, public, justification, ma
     return task
 
 
+def preflight_task(office_app):
+    """Office part of the preflight: the app starts and its documents expose SensitivityLabel."""
+    def task(app, backend):
+        version = str(getattr(app, "Version", "") or "unknown")
+        document = office_app.documents(app).Add()   # A new blank file, closed without saving.
+        try:
+            read_label(document, f"A new blank {office_app.name} file's label", required=False)
+        finally:
+            close_quietly(office_app, document)
+            document = None
+        return {"version": version}
+    return task
+
+
+def preflight(office_apps, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
+    """Before any file is copied: check pywin32 and that each Office app needed starts and supports labeling.
+
+    One clear error here replaces the same failure on every file. Raises RelabelError; returns {app: version}.
+    """
+    versions = {}
+    for office_app in office_apps:
+        try:
+            result = run_office(preflight_task(office_app), office_app, timeout)
+        except RelabelError as error:
+            raise RelabelError(f"Checked before processing any file: {office_app.name} can't be used for "
+                               f"sensitivity labels. {error}") from error
+        versions[office_app.name] = result["version"]
+        log.info("%s %s: sensitivity label API available.", office_app.name, result["version"])
+    return versions
+
+
 # ---------------------------------------------------------------------------
 # Pipeline (one file)
 # ---------------------------------------------------------------------------
@@ -1538,6 +1569,7 @@ def run_relabel(paths, args):
     if pdf_copies not in PDF_COPIES:
         raise RelabelError(f"pdf_copies must be one of {', '.join(PDF_COPIES)}, not {pdf_copies!r}.")
     office_files = [p for p in paths if p.suffix.lower() not in PDF_FORMATS]
+    office_versions = {}
     if office_files:
         require_windows()
         labels = load_labels(args.config)
@@ -1548,6 +1580,8 @@ def run_relabel(paths, args):
         justification = args.justification or input("Justification for the label change: ")
         if not justification.strip():
             raise RelabelError("Enter the justification for the label change.")
+        needed = [app for app in (EXCEL, WORD) if any(office_app_for(p) is app for p in office_files)]
+        office_versions = preflight(needed, args.timeout)
     else:
         restricted = public = justification = None
         maskable, target_kind = [], "public"
@@ -1558,7 +1592,8 @@ def run_relabel(paths, args):
         maskable=maskable, output_suffix=getattr(args, "output_suffix", None) or DEFAULT_OUTPUT_SUFFIX,
         pdf_copies=pdf_copies,
     )
-    report_path = write_report({"tool_version": TOOL_VERSION, "results": results})
+    report_path = write_report({"tool_version": TOOL_VERSION, "office_versions": office_versions,
+                                "results": results})
 
     print("\nSummary")
     for result in results:
