@@ -1193,6 +1193,17 @@ class PdfCopyTests(Base):
         path.write_bytes(PDF_PLAIN)
         self.assertEqual(relabel.pdf_label_ids(path), set())
 
+    def test_label_in_a_later_compressed_stream_is_found(self):
+        first = zlib.compress(b"BT /F1 12 Tf (page text) Tj ET")
+        second = zlib.compress(b"<pdfx:MSIP_Label_" + PUBLIC.label_id.encode() + b"_Enabled>true</pdfx:x>")
+        data = (b"%PDF-1.7\n4 0 obj\n<< /Length " + str(len(first)).encode() + b" /Filter /FlateDecode >>\n"
+                b"stream\n" + first + b"\nendstream\nendobj\n5 0 obj\n<< /Length " + str(len(second)).encode()
+                + b" /Filter /FlateDecode >>\nstream\r\n" + second + b"\r\nendstream\nendobj\n%%EOF\n")
+        path = self.folder / "two-streams.pdf"
+        path.write_bytes(data)
+        self.assertEqual(relabel.pdf_label_ids(path), {PUBLIC.label_id})
+        self.assertEqual(len(relabel.PDF_STREAM_PATTERN.findall(data)), 2)
+
     def test_inspect_shows_label_ids_in_unprotected_pdf(self):
         path = self.folder / "Labeled.pdf"
         path.write_bytes(fake_pdf(PUBLIC, "flate"))

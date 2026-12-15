@@ -595,7 +595,7 @@ def pdf_protection(path, chunk_size=1024 * 1024):
 
 
 LABEL_ID_PATTERN = re.compile(rb"MSIP_Label_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})_")
-PDF_STREAM_PATTERN = re.compile(rb"stream\r?\n")
+PDF_STREAM_PATTERN = re.compile(rb"(?<!end)stream\r?\n")   # Start of a stream's data (not "endstream").
 
 
 def pdf_label_ids(path):
