@@ -1,6 +1,6 @@
-# AMEX Restricted → AMEX Public relabel tool (Excel and Word)
+# AMEX Restricted → AMEX Public relabel tool (Excel, Word and their PDFs)
 
-Give it a **file**, a **folder** or a **.zip**. For every Excel and Word file it finds, it reads the sensitivity label. If the file is **AMEX Restricted**, it saves a copy labeled **AMEX Public** named `<name>_SB<ext>`. Your masking app then processes that copy.
+Give it a **file**, a **folder** or a **.zip**. For every Excel and Word file it finds, it reads the sensitivity label. If the file is **AMEX Restricted**, it saves a copy labeled **AMEX Public** named `<name>_SB<ext>`. For a PDF that was made from one of those files, Word or Excel also saves the Public copy as `<name>_SB.pdf` (§1.1). Your masking app then processes the copies.
 
 | Script | What it does |
 |---|---|
@@ -26,10 +26,40 @@ Everything runs inside one Python process: no CMD, PowerShell, batch files or ch
 
 4. **Other files:**
    - legacy `.xls`/`.doc` are reported (they can't carry labels; save them as `.xlsx`/`.docx` first);
-   - PDFs are listed as **MANUAL** (no supported API changes an existing PDF's label);
+   - PDFs: see §1.1;
    - anything else is ignored.
 
 **Source files are never changed.** Each file is copied to a local staging folder, relabeled there, checked, and only then published. Existing files are never overwritten. Files whose names already end in `_SB` are outputs of earlier runs and are not processed again.
+
+### 1.1 PDFs
+
+Microsoft offers no API that Python or Office can call to change the label of an **existing** PDF, so the tool never edits a PDF. Instead, the PDF is made again from its Word or Excel original:
+
+1. **A PDF is matched to its original by name**, in the same folder: `Report.pdf` ↔ `Report.docx` (or `Report.xlsx`, etc.; case doesn't matter).
+2. When that original is Restricted and gets its `_SB` copy, Word or Excel saves the **verified Public copy** as **`Report_SB.pdf`**, using its own PDF export (`ExportAsFixedFormat`, the same feature as File > Export > PDF). The original PDF is not changed.
+3. **The new PDF is checked before it is published:**
+   - It must not name the Restricted label, or any label other than Public. Otherwise it isn't published.
+   - It must not be encrypted. Otherwise it isn't published, unless you use `--allow-encrypted-output`.
+   - The tool reports whether the Public label ID was found in the PDF's metadata:
+     - **"Public label found in the PDF"**: confirmed.
+     - **"no label found in the PDF's metadata"**: the PDF was still published (its content comes from the Public copy), but check its label in Edge or File Explorer. Microsoft documents that PDFs made with File > Save As / Export inherit the label ([Microsoft Learn: PDF support](https://learn.microsoft.com/purview/sensitivity-labels-office-apps#pdf-support)). It doesn't say whether the scripting call does the same, so this is checked on every PDF rather than assumed.
+4. A PDF problem never stops the Word/Excel copy. It is reported on its own line.
+
+Summary statuses for PDFs:
+- **PDF OK**: `Report_SB.pdf` was made from `Report.docx`.
+- **MANUAL**: no new PDF could be made. The message says why:
+  - no Word/Excel file with the same name next to it;
+  - two possible originals (`Report.docx` and `Report.xlsx`);
+  - the original was skipped (already Public/Internal) or failed.
+
+  For these, put the original next to the PDF and run again, or use the Purview client in File Explorer.
+
+`pdf_copies` in `RUN_CONFIG` (or `--pdf-copies`) chooses when PDFs are made:
+- `"matching"` (default): only for originals that have a PDF next to them;
+- `"all"`: for every relabeled file;
+- `"none"`: never.
+
+`inspect` on an unprotected PDF shows the label IDs named in its metadata, and which configured label they are.
 
 **Zip safety:**
 - Not extracted, and reported: entries whose names point outside the folder, links, and password-protected entries.
@@ -89,6 +119,7 @@ RUN_CONFIG = {
     "target": "public",
     "output_dir": "",                           # empty: next to each file
     "output_suffix": "_SB",                     # Book.xlsx -> Book_SB.xlsx
+    "pdf_copies": "matching",                   # "matching", "all" or "none" (§1.1)
     ...
 }
 ```
@@ -100,11 +131,12 @@ python relabel.py inspect  "C:\Work\Batch.zip"
 python relabel.py relabel  "C:\Work\Batch.zip" --justification "Approved by …"
 python relabel.py relabel  "C:\Work\Folder" --recursive --justification "…"
 python relabel.py relabel  "C:\Work\Book.xlsx" "C:\Work\Letter.docx" --justification "…"
-       [--output-dir D:\Local\Out] [--output-suffix _SB] [--target public|internal] [--config labels.json] [--timeout 300]
+       [--output-dir D:\Local\Out] [--output-suffix _SB] [--pdf-copies matching|all|none]
+       [--target public|internal] [--config labels.json] [--timeout 300]
 ```
 
-The summary lists every file as **OK**, **SKIPPED**, **MANUAL** (PDF) or **FAILED**.
-- Exit codes: `0` done, `1` a failure, `2` no failures but PDFs were listed, `130` canceled.
+The summary lists every file as **OK** (with a `+ PDF` line when a PDF was made), **PDF OK**, **SKIPPED**, **MANUAL** (PDF) or **FAILED**.
+- Exit codes: `0` done, `1` a failure, `2` no failures but a PDF needs a manual step or wasn't made, `130` canceled.
 - A log is written to `logs\relabel_YYYYMMDD.log`.
 - An audit report (paths, hashes, label IDs, no file content) goes to `logs\reports\`.
 
@@ -122,6 +154,10 @@ The `_SB` copies are unencrypted and still contain PII until your masking app ha
 | `Expected the configured Restricted label, but … reports …` | The file's label isn't one in `labels.json` | Check the IDs with `inspect` |
 | `Output already exists` | An `_SB` file is already there | Delete or move it, or use `--output-dir` |
 | `password-protected in the zip` | The zip entry needs a password | Unzip it yourself, then give the folder |
+| `could not save the Public copy as PDF` | Office's PDF export failed (for example, an Excel workbook with nothing to print) | The `_SB` Word/Excel copy is fine; make the PDF from it in Office |
+| `PDF not published: it still names the Restricted label` | Office put the old label in the PDF | Report it; make the PDF in Office from the `_SB` copy and check its label |
+| `The PDF Office saved is … encrypted` | AMEX Public encrypts, or your rights keep the PDF encrypted | Same as for still-encrypted Office copies |
+| `no Word or Excel file named … next to it` | The PDF's original isn't in the folder or zip | Put the original next to it with the same name, or use the Purview client |
 
 For anything else, run `python diagnose.py --file <file>`. It prints each step's exact error and saves the output to `logs\diagnose_<pid>.txt`, with no file content.
 
@@ -136,20 +172,26 @@ For anything else, run `python diagnose.py --file <file>`. It prints each step's
 - no overwrite, and source unchanged;
 - timeouts and the watchdog;
 - `.zip` input: nested zips, names pointing outside the folder, links, password-protected entries, size and count limits, damaged zips;
+- PDFs: Word and Excel export arguments; export only after the Public label is confirmed; label found in plain or compressed PDF metadata; PDFs naming Restricted or another label not published; encrypted PDFs; export failures; no overwrite; matching by name (case-insensitive), two possible originals, original skipped or failed; a zip with a Word file and its PDF;
 - the command line and `RUN_CONFIG`.
 
 **What was tested where:**
-- **Here (Linux):** all 88 tests pass. The command line was also run on a synthetic `.zip`.
-- **Not tested here: real Excel, Word or Purview.** No Windows or Office is available in this environment.
+- **Here (Linux):** all 118 tests pass. The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
+- **Not tested here: real Excel, Word or Purview**, including whether Office's PDF export carries the label when called from a script. No Windows or Office is available in this environment. Do the checks below.
 
 **Before real data, on Windows with fictional data only:**
-1. `python make_synthetic.py C:\Temp\T\syn.xlsx` and `python make_synthetic.py C:\Temp\T\syn.docx`. Open each, apply **AMEX Restricted**, and save. Make a third file labeled AMEX Public or Internal.
-2. `python diagnose.py --file C:\Temp\T\syn.xlsx --file C:\Temp\T\syn.docx`: every step should be OK.
-3. Zip the three files into `C:\Temp\Batch.zip` (File Explorer → Send to → Compressed folder).
+1. Make the test files:
+   - `python make_synthetic.py C:\Temp\T\book.xlsx` and `python make_synthetic.py C:\Temp\T\letter.docx`. Open each, apply **AMEX Restricted**, and save.
+   - In Word, use File > Save As > PDF on the Restricted `letter.docx`, to get `letter.pdf`.
+   - Make one more file labeled AMEX Public or Internal, for example `done.docx`.
+2. `python diagnose.py --file C:\Temp\T\book.xlsx --file C:\Temp\T\letter.docx`: every step should be OK.
+3. Zip the four files into `C:\Temp\Batch.zip` (File Explorer → Send to → Compressed folder).
 4. Run `python relabel.py relabel C:\Temp\Batch.zip --justification "Synthetic test"`.
 5. Expect:
-   - `C:\Temp\Batch\syn_SB.xlsx` and `syn_SB.docx`, which open with **AMEX Public**;
-   - the Public/Internal file shown as SKIPPED;
+   - `C:\Temp\Batch\book_SB.xlsx` and `letter_SB.docx`, which open with **AMEX Public**;
+   - `letter_SB.pdf`, shown as **PDF OK**. Open it in Edge and check that it shows **AMEX Public**. Note whether the summary said "Public label found in the PDF". If it said "no label found", the scripting call doesn't carry the label in your Office build; use File > Export > PDF on `letter_SB.docx` instead;
+   - `letter.pdf` unchanged (still Restricted);
+   - `done.docx` shown as SKIPPED;
    - no leftover `EXCEL.EXE`/`WINWORD.EXE` processes;
    - nothing left in `%LOCALAPPDATA%\AmexRelabel\staging`.
 6. Run it again on the folder `C:\Temp\Batch`. The `_SB` files are not picked up again.

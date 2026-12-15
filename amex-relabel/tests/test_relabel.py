@@ -11,6 +11,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 import zipfile
+import zlib
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -57,6 +58,9 @@ class FakeOffice:
         self.started = []
         self.on_open = None
         self.last_justification = None
+        self.exports = []                # (document label, ExportAsFixedFormat args)
+        self.pdf_mode = "plain"          # plain | flate | none | encrypted | nothing | error
+        self.pdf_label = None            # Label written into the PDF (default: the document's label)
 
     def label_for(self, path):
         return self.labels.get(path, self.default_label)
@@ -111,6 +115,33 @@ class FakeDocument:
 
     def Close(self, save_changes):
         assert not save_changes  # Excel passes False, Word passes wdDoNotSaveChanges (0).
+
+    def ExportAsFixedFormat(self, *args):
+        # Word: (OutputFileName, ExportFormat, ...); Excel: (Type, Filename, ...)
+        office = self.office
+        office.exports.append((self.label, args))
+        if office.pdf_mode == "error":
+            raise FakeComError(0x800A11FD, "The export failed because this feature is not installed.")
+        if office.pdf_mode == "nothing":
+            return
+        path = args[0] if isinstance(args[0], str) else args[1]
+        Path(path).write_bytes(fake_pdf(office.pdf_label or self.label, office.pdf_mode))
+
+
+def fake_pdf(label, mode):
+    """A PDF shaped like one Office saves from a labeled document."""
+    name = f"MSIP_Label_{label.label_id}_Enabled".encode()
+    if mode == "none":
+        return PDF_PLAIN
+    if mode == "flate":
+        xmp = b"<x:xmpmeta><pdfx:" + name + b">true</pdfx:" + name + b"></x:xmpmeta>"
+        packed = zlib.compress(xmp)
+        return (b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Metadata 2 0 R >>\nendobj\n2 0 obj\n<< /Length "
+                + str(len(packed)).encode() + b" /Filter /FlateDecode >>\nstream\r\n" + packed
+                + b"\r\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+    encrypt = b" /Encrypt 5 0 R" if mode == "encrypted" else b""
+    return (b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n3 0 obj\n<< /" + name + b" (true) >>\nendobj\n"
+            b"trailer\n<< /Root 1 0 R /Info 3 0 R" + encrypt + b" >>\n%%EOF\n")
 
 
 class FakeDocuments:
@@ -415,7 +446,7 @@ class PdfTests(Base):
 
     def test_relabel_pdf_explains_supported_routes(self):
         path = self.write_pdf("f.pdf", PDF_PURVIEW)
-        with self.assertRaisesRegex(relabel.RelabelError, "cannot change a PDF's sensitivity label"):
+        with self.assertRaisesRegex(relabel.RelabelError, "API to change the label of an existing PDF"):
             relabel.relabel(path, RESTRICTED, PUBLIC, "x", run_office=lambda *a: self.fail("no Office"))
         self.assertEqual(path.read_bytes(), PDF_PURVIEW)
 
@@ -790,6 +821,48 @@ class MainTests(Base):
         self.assertEqual(run.call_args.kwargs["output_suffix"], "_Done")
 
 
+    def test_pdf_copies_default_and_option(self):
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many", return_value=[]) as many:
+            relabel.main(["relabel", str(self.source), "--justification", "x"])
+            self.assertEqual(many.call_args.kwargs["pdf_copies"], "matching")
+            relabel.main(["relabel", str(self.source), "--justification", "x", "--pdf-copies", "all"])
+            self.assertEqual(many.call_args.kwargs["pdf_copies"], "all")
+
+    def test_run_config_pdf_copies(self):
+        config = dict(relabel.RUN_CONFIG, mode="relabel", paths=[str(self.source)], justification="x",
+                      pdf_copies="None ")
+        with patch.dict(relabel.RUN_CONFIG, config), \
+                patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many", return_value=[]) as many:
+            self.assertEqual(relabel.main([]), 0)
+        self.assertEqual(many.call_args.kwargs["pdf_copies"], "none")
+        config["pdf_copies"] = "sometimes"
+        with patch.dict(relabel.RUN_CONFIG, config), \
+                patch.object(relabel, "relabel_many", return_value=[]) as many:
+            self.assertEqual(relabel.main([]), 1)
+        many.assert_not_called()
+
+    def test_summary_and_exit_code_with_pdfs(self):
+        pdf_ok = {"source": str(self.folder / "R.pdf"), "status": "pdf-done", "pdf_status": "verified",
+                  "message": "made R_SB.pdf from R.docx", "container": "pdf-protected"}
+        office_ok = {"source": str(self.source), "status": "ok",
+                     "report": {"output": "x_SB.xlsx", "output_container": "zip",
+                                "pdf": {"status": "unverified", "output": "x_SB.pdf"}}}
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many", return_value=[office_ok, pdf_ok]), \
+                patch("builtins.print") as printed:
+            code = relabel.main(["relabel", str(self.source), "--justification", "x"])
+        text = "\n".join(str(c.args[0]) if c.args else "" for c in printed.call_args_list)
+        self.assertEqual(code, 0)
+        self.assertIn("+ PDF x_SB.pdf (no label found in the PDF's metadata", text)
+        self.assertIn("PDF OK  R.pdf: made R_SB.pdf from R.docx (Public label found in the PDF)", text)
+        office_ok["report"]["pdf"] = {"status": "failed", "output": None, "message": "PDF not made: boom"}
+        with patch.object(relabel, "load_labels", return_value=relabel.LabelSet(RESTRICTED, PUBLIC)), \
+                patch.object(relabel, "relabel_many", return_value=[office_ok]), patch("builtins.print"):
+            self.assertEqual(relabel.main(["relabel", str(self.source), "--justification", "x"]), 2)
+
+
 class OutputSuffixTests(Base):
     def test_default_output_is_named_sb(self):
         report = self.relabel()
@@ -985,6 +1058,265 @@ class ZipInputTests(Base):
     def test_inspect_accepts_zip(self):
         batch = self.make_zip("Batch.zip", {"Scan.pdf": PDF_PURVIEW})
         self.assertEqual(relabel.main(["inspect", str(batch)]), 0)
+
+
+class PdfCopyTests(Base):
+    """Public PDFs made by Word/Excel from the verified Public copy."""
+
+    def pdf_out(self, stem=None):
+        return self.folder / f"{stem or self.source.stem}_SB.pdf"
+
+    def test_excel_saves_verified_copy_as_pdf(self):
+        report = self.relabel(pdf_copy=True)
+        self.assertEqual(report["pdf"]["status"], "verified")
+        self.assertEqual(report["pdf"]["output"], str(self.pdf_out()))
+        self.assertEqual(report["pdf"]["label_ids_found"], [PUBLIC.label_id])
+        self.assertEqual(report["pdf"]["sha256"], relabel.sha256(self.pdf_out()))
+        (label, args), = self.office.exports
+        self.assertTrue(label.matches(PUBLIC))                      # Exported only after the label change.
+        self.assertEqual(args[0], relabel.XL_TYPE_PDF)
+        self.assertTrue(args[3])                                    # IncludeDocProperties
+        self.assertEqual(self.output.read_bytes(), PLAIN_BYTES)
+        self.assertEqual(self.source.read_bytes(), ENCRYPTED_BYTES)
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_no_pdf_unless_asked(self):
+        report = self.relabel()
+        self.assertIsNone(report["pdf"])
+        self.assertEqual(self.office.exports, [])
+        self.assertFalse(self.pdf_out().exists())
+
+    def test_label_in_compressed_metadata_is_found(self):
+        self.office.pdf_mode = "flate"
+        self.assertEqual(self.relabel(pdf_copy=True)["pdf"]["status"], "verified")
+
+    def test_pdf_without_label_metadata_is_published_with_a_warning(self):
+        self.office.pdf_mode = "none"
+        pdf = self.relabel(pdf_copy=True)["pdf"]
+        self.assertEqual((pdf["status"], pdf["label_ids_found"]), ("unverified", []))
+        self.assertTrue(self.pdf_out().is_file())
+
+    def test_pdf_naming_restricted_label_is_not_published(self):
+        self.office.pdf_label = RESTRICTED
+        report = self.relabel(pdf_copy=True)
+        self.assertEqual(report["pdf"]["status"], "failed")
+        self.assertIn("still names the Restricted label", report["pdf"]["message"])
+        self.assertFalse(self.pdf_out().exists())
+        self.assertTrue(self.output.is_file())                     # The Office copy is still fine.
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_pdf_naming_another_label_is_not_published(self):
+        self.office.pdf_label = INTERNAL
+        report = self.relabel(pdf_copy=True)
+        self.assertIn("not the Public label", report["pdf"]["message"])
+        self.assertFalse(self.pdf_out().exists())
+
+    def test_encrypted_pdf_is_not_published_unless_allowed(self):
+        self.office.pdf_mode = "encrypted"
+        report = self.relabel(pdf_copy=True)
+        self.assertEqual(report["pdf"]["status"], "failed")
+        self.assertIn("Not published", report["pdf"]["message"])
+        self.assertFalse(self.pdf_out().exists())
+
+    def test_encrypted_pdf_published_when_allowed(self):
+        self.office.pdf_mode = "encrypted"
+        report = self.relabel(pdf_copy=True, allow_encrypted_output=True)
+        self.assertEqual(report["pdf"]["status"], "encrypted")
+        self.assertTrue(self.pdf_out().is_file())
+
+    def test_export_error_keeps_the_office_copy(self):
+        self.office.pdf_mode = "error"
+        report = self.relabel(pdf_copy=True)
+        self.assertEqual(report["pdf"]["status"], "failed")
+        self.assertIn("could not save the Public copy as PDF", report["pdf"]["message"])
+        self.assertIn("not installed", report["pdf"]["message"])
+        self.assertTrue(self.output.is_file())
+        self.assertFalse(self.pdf_out().exists())
+
+    def test_export_that_writes_nothing(self):
+        self.office.pdf_mode = "nothing"
+        report = self.relabel(pdf_copy=True)
+        self.assertIn("saved no PDF", report["pdf"]["message"])
+
+    def test_existing_pdf_output_is_never_overwritten(self):
+        self.pdf_out().write_bytes(b"keep me")
+        report = self.relabel(pdf_copy=True)
+        self.assertIn("already exists", report["pdf"]["message"])
+        self.assertEqual(self.pdf_out().read_bytes(), b"keep me")
+        self.assertEqual(self.office.exports, [])
+        self.assertTrue(self.output.is_file())
+
+    def test_no_export_when_the_label_change_is_not_confirmed(self):
+        self.office.ignore_set_label = True
+        with patch.object(relabel, "LABEL_CONFIRM_SECONDS", 0.3):
+            with self.assertRaisesRegex(relabel.RelabelError, "did not confirm the Public label"):
+                self.relabel(pdf_copy=True)
+        self.assertEqual(self.office.exports, [])
+        self.assertFalse(self.pdf_out().exists())
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def test_pdf_label_ids_helper(self):
+        for mode in ("plain", "flate"):
+            path = self.folder / f"{mode}.pdf"
+            path.write_bytes(fake_pdf(PUBLIC, mode))
+            self.assertEqual(relabel.pdf_label_ids(path), {PUBLIC.label_id})
+        path = self.folder / "upper.pdf"
+        path.write_bytes(fake_pdf(PUBLIC, "plain").replace(PUBLIC.label_id.encode(), PUBLIC.label_id.upper().encode()))
+        self.assertEqual(relabel.pdf_label_ids(path), {PUBLIC.label_id})
+        path.write_bytes(PDF_PLAIN)
+        self.assertEqual(relabel.pdf_label_ids(path), set())
+
+    def test_inspect_shows_label_ids_in_unprotected_pdf(self):
+        path = self.folder / "Labeled.pdf"
+        path.write_bytes(fake_pdf(PUBLIC, "flate"))
+        report = relabel.inspect(path)
+        self.assertEqual(report["pdf_label_ids"], [PUBLIC.label_id])
+        with patch("builtins.print") as printed:
+            relabel._print_inspection(report, relabel.LabelSet(RESTRICTED, PUBLIC))
+        text = "\n".join(str(c.args[0]) if c.args else "" for c in printed.call_args_list)
+        self.assertIn("Configured: Public", text)
+
+
+class WordPdfCopyTests(Base):
+    suffix = ".docx"
+
+    def test_word_export_arguments(self):
+        report = self.relabel(pdf_copy=True)
+        self.assertEqual(report["pdf"]["status"], "verified")
+        (label, args), = self.office.exports
+        self.assertTrue(label.matches(PUBLIC))
+        self.assertTrue(args[0].endswith(".pdf"))
+        self.assertEqual(args[1], relabel.WD_EXPORT_FORMAT_PDF)
+        self.assertFalse(args[2])                                   # OpenAfterExport
+        self.assertEqual(args[7], relabel.WD_EXPORT_DOCUMENT_CONTENT)
+        self.assertTrue(args[8])                                    # IncludeDocProps
+        self.assertTrue(args[9])                                    # KeepIRM
+        self.assertTrue((self.folder / f"{self.source.stem}_SB.pdf").is_file())
+
+
+class PdfPairingTests(Base):
+    """Existing PDFs are replaced by PDFs made from their Word/Excel originals."""
+
+    def setUp(self):
+        super().setUp()
+        self.staged = {}
+        real_copy = relabel.shutil.copy2
+
+        def copy2(src, dst, *a, **k):
+            self.staged[str(dst)] = Path(src).name
+            return real_copy(src, dst, *a, **k)
+        patcher = patch.object(relabel.shutil, "copy2", copy2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.labels_by_name = {}
+        self.office.label_for = lambda path: self.office.labels.get(
+            path, self.labels_by_name.get(self.staged.get(path), RESTRICTED))
+
+    def make(self, *names, content=ENCRYPTED_BYTES):
+        paths = []
+        for name in names:
+            path = self.folder / name
+            path.write_bytes(PDF_PURVIEW if name.lower().endswith(".pdf") else content)
+            paths.append(path)
+        return paths
+
+    def run_many(self, paths, pdf_copies="matching"):
+        return relabel.relabel_many(paths, RESTRICTED, PUBLIC, "Approved", staging_dir=self.staging,
+                                    run_office=self.run_office, maskable=[INTERNAL], pdf_copies=pdf_copies)
+
+    def by_name(self, results):
+        return {Path(r["source"]).name: r for r in results}
+
+    def test_matching_pdf_is_made_from_its_original(self):
+        paths = self.make("Report.docx", "Report.pdf", "Book.xlsx")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Report.docx"]["status"], "ok")
+        self.assertEqual(results["Report.docx"]["report"]["pdf"]["status"], "verified")
+        self.assertEqual(results["Report.pdf"]["status"], "pdf-done")
+        self.assertIn("made Report_SB.pdf from Report.docx", results["Report.pdf"]["message"])
+        self.assertIsNone(results["Book.xlsx"]["report"]["pdf"])  # No PDF next to it.
+        self.assertEqual(len(self.office.exports), 1)
+        self.assertTrue((self.folder / "Report_SB.pdf").is_file())
+        self.assertEqual((self.folder / "Report.pdf").read_bytes(), PDF_PURVIEW)  # Original PDF untouched.
+
+    def test_pairing_ignores_case(self):
+        paths = self.make("report.DOCX", "REPORT.pdf")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["REPORT.pdf"]["status"], "pdf-done")
+
+    def test_all_makes_a_pdf_for_every_relabeled_file(self):
+        paths = self.make("Report.docx", "Book.xlsx")
+        results = self.run_many(paths, "all")
+        self.assertEqual([r["report"]["pdf"]["status"] for r in results], ["verified", "verified"])
+        self.assertTrue((self.folder / "Book_SB.pdf").is_file())
+
+    def test_none_makes_no_pdfs(self):
+        paths = self.make("Report.docx", "Report.pdf")
+        results = self.by_name(self.run_many(paths, "none"))
+        self.assertEqual(results["Report.pdf"]["status"], "manual")
+        self.assertIn("PDF copies are off", results["Report.pdf"]["message"])
+        self.assertEqual(self.office.exports, [])
+
+    def test_pdf_without_original_is_manual(self):
+        paths = self.make("Scan.pdf", "Other.docx")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Scan.pdf"]["status"], "manual")
+        self.assertIn("no Word or Excel file named Scan", results["Scan.pdf"]["message"])
+        self.assertEqual(self.office.exports, [])
+
+    def test_two_possible_originals_are_not_guessed(self):
+        paths = self.make("Report.docx", "Report.xlsx", "Report.pdf")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Report.pdf"]["status"], "manual")
+        self.assertIn("are both next to it", results["Report.pdf"]["message"])
+        self.assertEqual(self.office.exports, [])
+
+    def test_original_already_public_is_explained(self):
+        self.labels_by_name["Report.docx"] = PUBLIC
+        paths = self.make("Report.docx", "Report.pdf")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Report.docx"]["status"], "skipped")
+        self.assertEqual(results["Report.pdf"]["status"], "manual")
+        self.assertIn("was skipped", results["Report.pdf"]["message"])
+
+    def test_original_failed_is_explained(self):
+        self.labels_by_name["Report.docx"] = relabel.Label("Other", "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee",
+                                                             RESTRICTED.site_id)
+        paths = self.make("Report.docx", "Report.pdf")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Report.docx"]["status"], "failed")
+        self.assertIn("failed, so no new PDF", results["Report.pdf"]["message"])
+
+    def test_pdf_not_made_is_explained(self):
+        self.office.pdf_mode = "error"
+        paths = self.make("Report.docx", "Report.pdf")
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual(results["Report.docx"]["status"], "ok")
+        self.assertEqual(results["Report.pdf"]["status"], "manual")
+        self.assertIn("its PDF was not made", results["Report.pdf"]["message"])
+
+    def test_results_keep_input_order(self):
+        paths = self.make("A.pdf", "A.docx", "B.xlsx")
+        self.assertEqual([Path(r["source"]).name for r in self.run_many(paths)], ["A.pdf", "A.docx", "B.xlsx"])
+
+    def test_bad_pdf_copies_value(self):
+        with self.assertRaisesRegex(relabel.RelabelError, "pdf_copies must be one of"):
+            self.run_many(self.make("A.docx"), "sometimes")
+
+    def test_zip_with_word_file_and_its_pdf(self):
+        batch = self.folder / "Batch.zip"
+        with zipfile.ZipFile(batch, "w") as archive:
+            archive.writestr("Q4/Report.docx", ENCRYPTED_BYTES)
+            archive.writestr("Q4/Report.pdf", PDF_PURVIEW)
+            archive.writestr("Q4/Scan.pdf", PDF_PURVIEW)
+        paths, errors = relabel.expand_paths([str(batch)])
+        self.assertEqual(errors, {})
+        results = self.by_name(self.run_many(paths))
+        self.assertEqual({k: v["status"] for k, v in results.items()},
+                         {"Report.docx": "ok", "Report.pdf": "pdf-done", "Scan.pdf": "manual"})
+        q4 = self.folder / "Batch" / "Q4"
+        self.assertEqual(sorted(p.name for p in q4.iterdir()),
+                         ["Report.docx", "Report.pdf", "Report_SB.docx", "Report_SB.pdf", "Scan.pdf"])
 
 
 if __name__ == "__main__":

@@ -7,9 +7,13 @@ Microsoft Purview enforce the label policy: downgrade justification, usage right
 and encryption. Nothing in this script edits file XML, removes encryption itself or
 works around a policy.
 
-PDF files can be inspected (read-only: is the file protected?) but not relabeled:
-Microsoft provides no Office COM or Python API to change an existing PDF's label.
-See PDF_GUIDANCE below for the supported ways.
+PDFs: Microsoft provides no Office COM or Python API to change an existing PDF's
+label. Instead, Word or Excel saves the relabeled Public copy as <name>_SB.pdf
+(ExportAsFixedFormat, Office's own PDF export), and the tool checks which label ID the
+new PDF names before publishing it. By default this is
+done when a PDF with the same name sits next to the Word/Excel file (the PDF was made
+from it); "pdf_copies" / --pdf-copies can make a PDF for every relabeled file, or none.
+A PDF without its Word/Excel original is listed for a manual step (PDF_GUIDANCE).
 
 Source files are never opened for writing. A staging copy is relabeled in a
 dedicated hidden Excel or Word instance, verified, and published as
@@ -39,6 +43,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -48,6 +53,7 @@ import time
 import traceback
 import uuid
 import zipfile
+import zlib
 
 
 # ---------------------------------------------------------------------------
@@ -62,11 +68,14 @@ RUN_CONFIG = {
     "target": "public",            # Label for Restricted files: "public" or "internal" (if configured)
     "output_dir": "",              # Empty: next to each source file
     "output_suffix": "_SB",        # Added to the file name: Book.xlsx -> Book_SB.xlsx
+    "pdf_copies": "matching",      # Also save the Public copy as <name>_SB.pdf (made by Word/Excel):
+                                   #   "matching": when a PDF with the same name is next to the Word/Excel file
+                                   #   "all": for every relabeled file      "none": never
     "timeout_seconds": 300,        # Per file
     "allow_encrypted_output": False,
 }
 
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = "2.3.0"
 HERE = Path(__file__).resolve().parent
 PROFILE = HERE / "labels.json"
 LOG_DIR = HERE / "logs"
@@ -82,6 +91,8 @@ ZIP_MAX_FILES = 10_000             # Limits for a .zip input (and the .zip files
 ZIP_MAX_BYTES = 4 * 1024 ** 3
 ZIP_MAX_DEPTH = 3                  # .zip inside .zip inside .zip
 ZIP_SKIPPED_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+PDF_COPIES = ("matching", "all", "none")
+PDF_SCAN_MAX_BYTES = 512 * 1024 * 1024   # Larger PDFs: only the uncompressed bytes are searched for label IDs.
 DEFAULT_TIMEOUT_SECONDS = 300
 LABEL_CONFIRM_SECONDS = 30
 QUIT_WAIT_SECONDS = 30
@@ -89,6 +100,13 @@ TERMINATE_JOIN_SECONDS = 30
 
 MSO_ASSIGNMENT_METHOD_PRIVILEGED = 1   # The label was chosen by the user (not by default/auto).
 MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
+WD_EXPORT_FORMAT_PDF = 17              # Word: Document.ExportAsFixedFormat constants
+WD_EXPORT_OPTIMIZE_FOR_PRINT = 0
+WD_EXPORT_ALL_DOCUMENT = 0
+WD_EXPORT_DOCUMENT_CONTENT = 0
+WD_EXPORT_CREATE_NO_BOOKMARKS = 0
+XL_TYPE_PDF = 0                        # Excel: Workbook.ExportAsFixedFormat constants
+XL_QUALITY_STANDARD = 0
 
 ZIP_MAGIC = b"PK\x03\x04"                          # Unencrypted Office Open XML package
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"    # Compound file: encrypted (RMS/password) Office file
@@ -97,14 +115,15 @@ PDF_IRM_MARKER = b"MicrosoftIRMServices"           # Security handler of Purview
 PDF_ENCRYPT_MARKER = b"/Encrypt"
 
 PDF_GUIDANCE = (
-    "This tool cannot change a PDF's sensitivity label: Microsoft provides no Office COM or Python API "
-    "for labels on an existing PDF, and editing the PDF directly would bypass Purview. Supported ways:\n"
-    "  1. File Explorer: if IT installed the Microsoft Purview Information Protection client, right-click "
+    "PDFs marked MANUAL were not changed. Microsoft provides no Office COM or Python API to change the "
+    "label of an existing PDF, and editing the PDF directly would bypass Purview. Supported ways:\n"
+    "  1. Easiest: put the Word or Excel file the PDF was made from next to it, with the same name "
+    "(Report.pdf + Report.docx), and run this tool again. It relabels the Word/Excel file and has Word/Excel "
+    "save the Public copy as Report_SB.pdf.\n"
+    "  2. File Explorer: if IT installed the Microsoft Purview Information Protection client, right-click "
     "the PDF(s) and use its sensitivity labeling option (several PDFs can be selected at once).\n"
-    "  2. SharePoint/OneDrive in the browser, if your tenant enabled PDF labeling: open the PDF and use "
+    "  3. SharePoint/OneDrive in the browser, if your tenant enabled PDF labeling: open the PDF and use "
     "Sensitivity.\n"
-    "  3. If the PDF was created from a Word or Excel file: relabel that file with this tool, then save "
-    "it as PDF in Office (File > Save As > PDF). Microsoft documents that the PDF inherits the label.\n"
     "Afterwards, run 'inspect' on the PDF to confirm it is no longer protected."
 )
 
@@ -363,11 +382,13 @@ def document_path(value):
     if suffix in LEGACY_FORMATS:
         raise RelabelError(f"{path.name}: legacy {suffix} files can't carry built-in sensitivity labels. "
                            f"Save it as {LEGACY_FORMATS[suffix]} in Office first.")
+    if not path.exists():
+        raise RelabelError(f"File or folder does not exist: {path}")
     if suffix not in FORMATS or path.name.startswith("~$"):
         raise RelabelError(f"{path.name}: supported files are Excel ({', '.join(sorted(EXCEL_FORMATS))}), "
-                           f"Word ({', '.join(sorted(WORD_FORMATS))}) and PDF (inspect only).")
+                           f"Word ({', '.join(sorted(WORD_FORMATS))}), PDF and .zip.")
     if not path.is_file():
-        raise RelabelError(f"File does not exist: {path}")
+        raise RelabelError(f"Not a file: {path}")
     return path
 
 
@@ -573,6 +594,33 @@ def pdf_protection(path, chunk_size=1024 * 1024):
     return "pdf-encrypted" if encrypted else "pdf"
 
 
+LABEL_ID_PATTERN = re.compile(rb"MSIP_Label_([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})_")
+PDF_STREAM_PATTERN = re.compile(rb"stream\r?\n")
+
+
+def pdf_label_ids(path):
+    """Sensitivity label IDs named in a PDF's metadata (MSIP_Label_<id>_... entries). Read-only.
+
+    Office writes the label of a labeled document into the PDF it saves. The entries can be plain text
+    or inside compressed (Flate) streams, so both are searched. Returns a set of lowercase IDs.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read(PDF_SCAN_MAX_BYTES + 1)
+    found = {m.group(1).decode("ascii").lower() for m in LABEL_ID_PATTERN.finditer(data)}
+    if len(data) > PDF_SCAN_MAX_BYTES:
+        return found
+    for match in PDF_STREAM_PATTERN.finditer(data):
+        end = data.find(b"endstream", match.end())
+        if end < 0:
+            break
+        try:
+            inflated = zlib.decompressobj().decompress(data[match.end():end], 64 * 1024 * 1024)
+        except zlib.error:
+            continue
+        found.update(m.group(1).decode("ascii").lower() for m in LABEL_ID_PATTERN.finditer(inflated))
+    return found
+
+
 CONTAINER_TEXT = {
     "zip": "not encrypted (Python libraries such as openpyxl and python-docx can read it)",
     "ole": "encrypted container (Rights Management or password); Python libraries cannot read it",
@@ -667,6 +715,18 @@ class ExcelApp:
             True,         # Editable (open templates as templates)
         )
 
+    def export_pdf(self, document, path, missing):
+        document.ExportAsFixedFormat(
+            XL_TYPE_PDF,          # Type
+            str(path),            # Filename
+            XL_QUALITY_STANDARD,  # Quality
+            True,                 # IncludeDocProperties (the label is carried with the document properties)
+            False,                # IgnorePrintAreas
+            missing,              # From
+            missing,              # To
+            False,                # OpenAfterPublish
+        )
+
     def close(self, document):
         document.Close(False)
 
@@ -719,6 +779,24 @@ class WordApp:
             False,        # OpenAndRepair
             missing,      # DocumentDirection
             True,         # NoEncodingDialog
+        )
+
+    def export_pdf(self, document, path, missing):
+        document.ExportAsFixedFormat(
+            str(path),                      # OutputFileName
+            WD_EXPORT_FORMAT_PDF,           # ExportFormat
+            False,                          # OpenAfterExport
+            WD_EXPORT_OPTIMIZE_FOR_PRINT,   # OptimizeFor
+            WD_EXPORT_ALL_DOCUMENT,         # Range
+            1,                              # From
+            1,                              # To
+            WD_EXPORT_DOCUMENT_CONTENT,     # Item: the document, without comment or tracked-change markup
+            True,                           # IncludeDocProps (the label is carried with the document properties)
+            True,                           # KeepIRM: keep protection if the label has any
+            WD_EXPORT_CREATE_NO_BOOKMARKS,  # CreateBookmarks
+            True,                           # DocStructureTags
+            True,                           # BitmapMissingFonts
+            False,                          # UseISO19005_1 (PDF/A)
         )
 
     def close(self, document):
@@ -995,7 +1073,7 @@ def inspect_task(office_app, path):
     return task
 
 
-def relabel_task(office_app, staging_file, restricted, public, justification, maskable=()):
+def relabel_task(office_app, staging_file, restricted, public, justification, maskable=(), pdf_path=None):
     def task(app, backend):
         document = open_document(office_app, app, staging_file, False, backend.missing)
         try:
@@ -1026,8 +1104,16 @@ def relabel_task(office_app, staging_file, restricted, public, justification, ma
             document = None
 
         document = open_document(office_app, app, staging_file, True, backend.missing)
+        pdf_error = None
         try:
             after = read_label(document, "The reopened copy's sensitivity label")
+            if pdf_path and after.matches(public):
+                # Only the verified Public copy is saved as PDF. A failure here costs the PDF, not the copy.
+                try:
+                    office_app.export_pdf(document, pdf_path, backend.missing)
+                except Exception as error:
+                    pdf_error = f"{office_app.name} could not save the Public copy as PDF. {describe_exception(error)}"
+                    log.error("%s", pdf_error)
         finally:
             close_quietly(office_app, document)
             document = None
@@ -1035,7 +1121,7 @@ def relabel_task(office_app, staging_file, restricted, public, justification, ma
             raise RelabelError(f"After saving and reopening, {office_app.name} reports {after.describe()}, "
                                "not the Public label.")
         warn_if_name_differs(after, public)
-        return {"before": asdict(before), "after": asdict(after)}
+        return {"before": asdict(before), "after": asdict(after), "pdf_error": pdf_error}
     return task
 
 
@@ -1045,8 +1131,11 @@ def relabel_task(office_app, staging_file, restricted, public, justification, ma
 def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
     container = file_container(source)
     if source.suffix.lower() in PDF_FORMATS:
-        return {"path": str(source), "type": "PDF", "label": None, "label_readable": False,
-                "container": container}
+        report = {"path": str(source), "type": "PDF", "label": None, "label_readable": False,
+                  "container": container}
+        if container == "pdf":
+            report["pdf_label_ids"] = sorted(pdf_label_ids(source))
+        return report
     office_app = office_app_for(source)
     result = run_office(inspect_task(office_app, str(source)), office_app, timeout)
     label = Label.from_record(result["label"], "The file's label") if result.get("label") else None
@@ -1056,11 +1145,12 @@ def inspect(source, timeout=DEFAULT_TIMEOUT_SECONDS, run_office=run_in_office):
 
 def relabel(source, restricted, public, justification, *, output_dir=None, staging_dir=None,
             timeout=DEFAULT_TIMEOUT_SECONDS, allow_encrypted_output=False, run_office=run_in_office,
-            maskable=(), output_suffix=DEFAULT_OUTPUT_SUFFIX):
+            maskable=(), output_suffix=DEFAULT_OUTPUT_SUFFIX, pdf_copy=False):
     """Relabel a staging copy to `public` (the target label), verify it, and publish <stem><suffix><ext>.
 
-    Files that already have the target label or one of the `maskable` labels raise AlreadyMaskable.
-    Returns an audit report.
+    With pdf_copy, Word/Excel also saves the verified copy as <stem><suffix>.pdf. A PDF problem doesn't stop
+    the Office copy: it is recorded in report["pdf"]. Files that already have the target label or one of the
+    `maskable` labels raise AlreadyMaskable. Returns an audit report.
     """
     office_app = office_app_for(source)  # Raises with guidance for PDFs.
     justification = (justification or "").strip()
@@ -1072,6 +1162,12 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     destination = output_dir / f"{source.stem}{check_output_suffix(output_suffix)}{source.suffix}"
     if os.path.lexists(destination):
         raise RelabelError(f"Output already exists: {destination}")
+    pdf_report = None
+    pdf_destination = destination.with_suffix(".pdf") if pdf_copy else None
+    if pdf_destination and os.path.lexists(pdf_destination):
+        pdf_report = {"status": "failed", "output": None,
+                      "message": f"PDF not made: {pdf_destination.name} already exists."}
+        pdf_destination = None
 
     started = datetime.now(timezone.utc)
     source_hash = sha256(source)
@@ -1079,11 +1175,13 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
     staging_dir = Path(staging_dir) if staging_dir else default_staging_dir()
     staging_dir.mkdir(parents=True, exist_ok=True)
     staging_file = staging_dir / f"relabel-{uuid.uuid4().hex}{source.suffix}"
+    staging_pdf = staging_file.with_suffix(".pdf") if pdf_destination else None
     source_changed = False
     try:
         shutil.copy2(source, staging_file)
         log.info("Staging copy: %s", staging_file)
-        task = relabel_task(office_app, str(staging_file), restricted, public, justification, tuple(maskable))
+        task = relabel_task(office_app, str(staging_file), restricted, public, justification, tuple(maskable),
+                            str(staging_pdf) if staging_pdf else None)
         result = run_office(task, office_app, timeout)
         before = Label.from_record(result.get("before"), "The label before the change")
         after = Label.from_record(result.get("after"), "The saved copy's label")
@@ -1106,11 +1204,17 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
 
         publish(staging_file, destination)
         log.info("Published: %s", destination)
+        if staging_pdf:
+            pdf_report = finish_pdf(staging_pdf, pdf_destination, result.get("pdf_error"), public,
+                                    restricted.ids, allow_encrypted_output)
     finally:
-        try:
-            staging_file.unlink(missing_ok=True)
-        except OSError as error:
-            log.error("Could not delete the staging copy %s: %s", staging_file, error)
+        for path in (staging_file, staging_pdf):
+            if path is None:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                log.error("Could not delete the staging copy %s: %s", path, error)
         source_changed = sha256(source) != source_hash
         if source_changed:
             log.critical("The source file changed during processing: %s", source)
@@ -1134,35 +1238,145 @@ def relabel(source, restricted, public, justification, *, output_dir=None, stagi
         "label_before": asdict(before),
         "label_after": asdict(after),
         "justification": justification,
+        "pdf": pdf_report,
     }
+
+
+def finish_pdf(staging_pdf, destination, export_error, public, restricted_ids, allow_encrypted_output=False):
+    """Check the PDF Office saved from the verified Public copy and publish it. Never raises for PDF problems:
+    returns {"status": verified | unverified | encrypted | failed, ...}."""
+    def failed(message):
+        log.error("%s", message)
+        return {"status": "failed", "output": None, "message": message}
+
+    if export_error:
+        return failed(export_error)
+    if not staging_pdf.is_file() or file_container(staging_pdf) == "unknown":
+        return failed("PDF not made: Office reported success but saved no PDF.")
+    container = file_container(staging_pdf)
+    ids = pdf_label_ids(staging_pdf)
+    restricted_found = ids & {i.lower() for i in restricted_ids}
+    public_found = ids & {i.lower() for i in public.ids}
+    if restricted_found:
+        return failed("PDF not published: it still names the Restricted label "
+                      f"({', '.join(sorted(restricted_found))}).")
+    if ids and not public_found:
+        return failed(f"PDF not published: it names label ID(s) {', '.join(sorted(ids))}, not the Public label.")
+    if container != "pdf":
+        message = f"The PDF Office saved is a {CONTAINER_TEXT[container]}: the Public label or your rights keep it encrypted."
+        if not allow_encrypted_output:
+            return failed(message + " Not published.")
+        log.warning(message)
+        status = "encrypted"
+    elif public_found:
+        status = "verified"
+    else:
+        status = "unverified"
+        log.warning("%s: Office saved the PDF, but no label was found in its metadata. Check its label in "
+                    "Edge or File Explorer before use.", destination.name)
+    try:
+        publish(staging_pdf, destination)
+    except (RelabelError, OSError) as error:
+        return failed(f"PDF not published: {error}")
+    log.info("Published: %s", destination)
+    return {"status": status, "output": str(destination), "sha256": sha256(destination),
+            "container": container, "label_ids_found": sorted(ids)}
 
 
 # ---------------------------------------------------------------------------
 # Pipeline (many files)
 # ---------------------------------------------------------------------------
-def relabel_many(sources, restricted, public, justification, **options):
-    """Relabel each Excel/Word file; PDFs are listed for a manual step. One failure doesn't stop the rest."""
+def _same_name_key(path):
+    return (str(path.parent).lower(), path.stem.lower())   # Windows file names ignore case.
+
+
+def pair_pdfs(sources):
+    """Match each PDF with the Word/Excel file it was made from: same folder, same name (Report.pdf + Report.docx).
+
+    Returns {pdf: original or None} and {pdf: reason} for PDFs without a single original.
+    """
+    originals = {}
+    for source in sources:
+        if source.suffix.lower() not in PDF_FORMATS:
+            originals.setdefault(_same_name_key(source), []).append(source)
+    pairs, reasons = {}, {}
+    for pdf in (s for s in sources if s.suffix.lower() in PDF_FORMATS):
+        found = originals.get(_same_name_key(pdf), [])
+        pairs[pdf] = found[0] if len(found) == 1 else None
+        if not found:
+            reasons[pdf] = (f"no Word or Excel file named {pdf.stem} next to it, so no Public PDF can be made "
+                            "from its original")
+        elif len(found) > 1:
+            reasons[pdf] = (f"{' and '.join(f.name for f in found)} are both next to it; can't tell which one "
+                            "it was made from")
+    return pairs, reasons
+
+
+def relabel_many(sources, restricted, public, justification, *, pdf_copies="none", **options):
+    """Relabel each Excel/Word file. One failure doesn't stop the rest.
+
+    pdf_copies: "matching" saves a Public PDF (<name>_SB.pdf, made by Word/Excel) for Word/Excel files that have a
+    PDF of the same name next to them; "all" for every relabeled file; "none" never. PDFs that are replaced this
+    way get status "pdf-done"; other PDFs are listed as "manual".
+    """
+    if pdf_copies not in PDF_COPIES:
+        raise RelabelError(f"pdf_copies must be one of {', '.join(PDF_COPIES)}, not {pdf_copies!r}.")
+    pairs, reasons = pair_pdfs(sources)
+    if pdf_copies == "all":
+        make_pdf = {s for s in sources if s.suffix.lower() not in PDF_FORMATS}
+    elif pdf_copies == "matching":
+        make_pdf = {original for original in pairs.values() if original is not None}
+    else:
+        make_pdf = set()
+    office_results = {}
     results = []
     for index, source in enumerate(sources, 1):
-        print(f"[{index}/{len(sources)}] {source.name}", flush=True)
         if source.suffix.lower() in PDF_FORMATS:
-            results.append({"source": str(source), "status": "manual",
-                            "message": "PDF: label must be changed with a supported Purview tool (see below)",
-                            "container": file_container(source)})
+            results.append(source)   # Filled in below, once its original (if any) is done.
             continue
+        print(f"[{index}/{len(sources)}] {source.name}", flush=True)
         try:
-            report = relabel(source, restricted, public, justification, **options)
-            results.append({"source": str(source), "status": "ok", "report": report})
+            report = relabel(source, restricted, public, justification, pdf_copy=source in make_pdf, **options)
+            entry = {"source": str(source), "status": "ok", "report": report}
         except AlreadyMaskable as error:
             log.info("%s: %s", source.name, error)
-            results.append({"source": str(source), "status": "skipped", "message": str(error)})
+            entry = {"source": str(source), "status": "skipped", "message": str(error)}
         except RelabelError as error:
             log.error("%s: %s", source.name, error)
-            results.append({"source": str(source), "status": "failed", "message": str(error)})
+            entry = {"source": str(source), "status": "failed", "message": str(error)}
         except OSError as error:
             log.error("%s: %s", source.name, error)
-            results.append({"source": str(source), "status": "failed", "message": f"{type(error).__name__}: {error}"})
+            entry = {"source": str(source), "status": "failed", "message": f"{type(error).__name__}: {error}"}
+        office_results[source] = entry
+        results.append(entry)
+    for position, item in enumerate(results):
+        if isinstance(item, Path):
+            results[position] = _pdf_result(item, pairs.get(item), office_results, reasons, pdf_copies)
     return results
+
+
+def _pdf_result(pdf, original, office_results, reasons, pdf_copies):
+    entry = {"source": str(pdf), "status": "manual", "container": file_container(pdf)}
+    if original is None:
+        entry["message"] = reasons.get(pdf, "not changed")
+        return entry
+    entry["original"] = str(original)
+    if pdf_copies == "none":
+        entry["message"] = f"PDF copies are off (pdf_copies = none); its original is {original.name}"
+        return entry
+    done = office_results[original]
+    pdf_report = (done.get("report") or {}).get("pdf") or {}
+    if done["status"] == "ok" and pdf_report.get("output"):
+        entry.update(status="pdf-done", output=pdf_report["output"], pdf_status=pdf_report["status"],
+                     message=f"made {Path(pdf_report['output']).name} from {original.name}")
+    elif done["status"] == "skipped":
+        entry["message"] = (f"its original {original.name} was skipped ({done['message']}), so no new PDF was "
+                            "made. Check this PDF's label yourself")
+    elif done["status"] == "ok":
+        entry["message"] = f"{original.name} was relabeled, but its PDF was not made: {pdf_report.get('message')}"
+    else:
+        entry["message"] = f"its original {original.name} failed, so no new PDF was made"
+    return entry
 
 
 def write_report(report, log_dir=None):
@@ -1216,6 +1430,9 @@ def build_parser():
     relabel_cmd.add_argument("--output-dir")
     relabel_cmd.add_argument("--output-suffix", default=DEFAULT_OUTPUT_SUFFIX,
                              help="Added to output file names (default: _SB, so Book.xlsx -> Book_SB.xlsx)")
+    relabel_cmd.add_argument("--pdf-copies", choices=PDF_COPIES, default="matching",
+                             help="Also save Public copies as <name>_SB.pdf, made by Word/Excel: 'matching' (default) "
+                                  "when a PDF with the same name is next to the Word/Excel file, 'all', or 'none'")
     relabel_cmd.add_argument("--staging-dir")
     relabel_cmd.add_argument("--target", choices=["public", "internal"], default="public",
                              help="Label to give Restricted files (default: public)")
@@ -1249,6 +1466,7 @@ def _args_from_run_config():
         justification=RUN_CONFIG.get("justification") or None,
         output_dir=RUN_CONFIG.get("output_dir") or None,
         output_suffix=RUN_CONFIG.get("output_suffix") or DEFAULT_OUTPUT_SUFFIX,
+        pdf_copies=(RUN_CONFIG.get("pdf_copies") or "matching").strip().lower(),
         staging_dir=None,
         config=None,
         target=(RUN_CONFIG.get("target") or "public").strip().lower(),
@@ -1265,8 +1483,15 @@ def _print_inspection(report, labels=None):
     if label and labels is not None:
         kind = labels.kind_of(Label.from_record(label, "The file's label"))
         print(f"  Configured: {kind.capitalize() if kind else 'NOT one of the labels in labels.json'}")
-    if not report["label_readable"]:
-        print("  Label:      not readable here (no supported Python/COM API for PDF labels; "
+    pdf_ids = report.get("pdf_label_ids")
+    if pdf_ids:
+        print(f"  Label IDs in the PDF's metadata: {', '.join(pdf_ids)}")
+        if labels is not None:
+            kinds = [kind for kind, configured in labels.items() if configured.ids & set(pdf_ids)]
+            print(f"  Configured: {', '.join(k.capitalize() for k in kinds) or 'NOT one of the labels in labels.json'}")
+        print("  (Read from the PDF's metadata. Edge or File Explorer shows the label Purview applies.)")
+    elif not report["label_readable"]:
+        print("  Label:      not readable here (no label found in the PDF's metadata, or the PDF is protected; "
               "check it in Edge or with the Purview File Explorer labeler)")
     elif label:
         print(f"  Label name: {label['name'] or '(Office did not supply a name)'}")
@@ -1300,8 +1525,18 @@ def run_inspect(paths, timeout, config=None):
     return 1 if failures else 0
 
 
+PDF_STATUS_TEXT = {
+    "verified": "Public label found in the PDF",
+    "unverified": "no label found in the PDF's metadata: check it in Edge or File Explorer",
+    "encrypted": "STILL ENCRYPTED",
+}
+
+
 def run_relabel(paths, args):
     check_output_suffix(getattr(args, "output_suffix", None))  # Fail before any work.
+    pdf_copies = (getattr(args, "pdf_copies", None) or "none").strip().lower()
+    if pdf_copies not in PDF_COPIES:
+        raise RelabelError(f"pdf_copies must be one of {', '.join(PDF_COPIES)}, not {pdf_copies!r}.")
     office_files = [p for p in paths if p.suffix.lower() not in PDF_FORMATS]
     if office_files:
         require_windows()
@@ -1321,6 +1556,7 @@ def run_relabel(paths, args):
         output_dir=args.output_dir, staging_dir=args.staging_dir, timeout=args.timeout,
         allow_encrypted_output=args.allow_encrypted_output,
         maskable=maskable, output_suffix=getattr(args, "output_suffix", None) or DEFAULT_OUTPUT_SUFFIX,
+        pdf_copies=pdf_copies,
     )
     report_path = write_report({"tool_version": TOOL_VERSION, "results": results})
 
@@ -1331,8 +1567,15 @@ def run_relabel(paths, args):
             report = result["report"]
             print(f"  OK      {name} -> {report['output']} "
                   f"({'not encrypted' if report['output_container'] == 'zip' else 'STILL ENCRYPTED'})")
+            pdf = report.get("pdf")
+            if pdf and pdf.get("output"):
+                print(f"          + PDF {pdf['output']} ({PDF_STATUS_TEXT[pdf['status']]})")
+            elif pdf:
+                print(f"          + {pdf['message']}")
+        elif result["status"] == "pdf-done":
+            print(f"  PDF OK  {name}: {result['message']} ({PDF_STATUS_TEXT[result['pdf_status']]})")
         elif result["status"] == "manual":
-            print(f"  MANUAL  {name} ({CONTAINER_TEXT[result['container']]})")
+            print(f"  MANUAL  {name}: {result['message']} ({CONTAINER_TEXT[result['container']]})")
         elif result["status"] == "skipped":
             print(f"  SKIPPED {name}: {result['message']}")
         else:
@@ -1344,7 +1587,9 @@ def run_relabel(paths, args):
     print(f"\nAudit report: {report_path}")
     if any(r["status"] == "failed" for r in results):
         return 1
-    return 2 if any(r["status"] == "manual" for r in results) else 0
+    pdf_missing = any(r["status"] == "ok" and (r["report"].get("pdf") or {}).get("status") == "failed"
+                      for r in results)
+    return 2 if pdf_missing or any(r["status"] == "manual" for r in results) else 0
 
 
 def main(argv=None):
