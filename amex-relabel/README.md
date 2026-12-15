@@ -29,6 +29,8 @@ Everything runs inside one Python process: no CMD, PowerShell, batch files or ch
    - PDFs: see §1.1;
    - anything else is ignored.
 
+**Checked first:** before any file is copied, the tool starts each Office app the batch needs once, opens a new blank file (closed without saving) and reads its label. A missing pywin32, or an Office build without built-in labeling, then gives one clear error instead of the same failure on every file.
+
 **Source files are never changed.** Each file is copied to a local staging folder, relabeled there, checked, and only then published. Existing files are never overwritten. Files whose names already end in `_SB` are outputs of earlier runs and are not processed again.
 
 ### 1.1 PDFs
@@ -180,10 +182,11 @@ For anything else, run `python diagnose.py --file <file>`. It prints each step's
 - timeouts and the watchdog;
 - `.zip` input: nested zips, names pointing outside the folder, links, password-protected entries, size and count limits, damaged zips;
 - PDFs: Word and Excel export arguments; export only after the Public label is confirmed; label found in plain or compressed PDF metadata; PDFs naming Restricted or another label not published; encrypted PDFs; export failures; no overwrite; matching by name (case-insensitive), two possible originals, original skipped or failed; a zip with a Word file and its PDF;
+- the check before the batch (runs once per Office app, stops everything if pywin32 or labeling is missing, skipped for PDF-only runs);
 - the command line and `RUN_CONFIG`.
 
 **What was tested where:**
-- **Here (Linux):** all 118 tests pass. The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
+- **Here (Linux):** all 125 tests pass. The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
 - **Not tested here: real Excel, Word or Purview**, including whether Office's PDF export carries the label when called from a script. No Windows or Office is available in this environment. Do the checks below.
 
 **Before real data, on Windows with fictional data only:**
@@ -203,6 +206,25 @@ For anything else, run `python diagnose.py --file <file>`. It prints each step's
    - nothing left in `%LOCALAPPDATA%\AmexRelabel\staging`.
 6. Run it again on the folder `C:\Temp\Batch`. The `_SB` files are not picked up again.
 
-## 8. Earlier issue: `CreateJobObject` traceback
+## 8. PDFs without a Word/Excel original: Microsoft Graph (needs IT authorization; not built)
+
+For a PDF whose original isn't available, the only documented API that changes its label is Microsoft Graph [`driveItem: assignSensitivityLabel`](https://learn.microsoft.com/graph/api/driveitem-assignsensitivitylabel). It works on files **stored in SharePoint or OneDrive**, not on files on your laptop. It isn't built into this tool, because every prerequisite below needs your IT/Purview administrators:
+
+| Prerequisite (from Microsoft's documentation) | Who |
+|---|---|
+| The PDFs are in SharePoint/OneDrive, with [sensitivity labels and PDF support enabled](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#adding-support-for-pdf) for the tenant | SharePoint/Purview admin |
+| An Entra ID app registration with the **Files.ReadWrite.All** permission (delegated: acts as you, with your rights), plus admin consent | Entra admin |
+| Approval to use this **protected API** ("more validations, beyond permission and consent") | Microsoft, requested by IT |
+| **Metered API** billing [set up](https://learn.microsoft.com/graph/metered-api-setup) (an Azure subscription); charges may apply | IT / Azure owner |
+| The global Microsoft cloud (not US Government or 21Vianet) | — |
+
+What the call needs, per the documentation:
+- the label ID (`sensitivityLabelId`, the same `label_id` as in `labels.json`);
+- `justificationText`, which is **required when downgrading** (Restricted → Public);
+- an access token for your account.
+
+The call returns `202 Accepted`, and the label change completes in the background; the response includes a URL to check its progress. Documented failures include `423 Locked` and, for some encrypted labels, `Not Supported` in app-only mode. Once IT has set these up, this route can be added to the tool as a separate, opt-in step.
+
+## 9. Earlier issue: `CreateJobObject` traceback
 
 The first version ran Excel through a hidden worker process and created a Windows Job Object (`relabel.py:185`). That call is unnecessary for labeling, and it is the kind of process-control call that endpoint security watches. It was removed, along with process enumeration and terminate/quota handles. The tool now runs a dedicated hidden Office instance in a thread, with a watchdog that can stop only that instance. `python diagnose.py --probe-job-object` reproduces the old call with full error codes.
