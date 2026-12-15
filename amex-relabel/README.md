@@ -42,7 +42,14 @@ Microsoft offers no API that Python or Office can call to change the label of an
    - It must not be encrypted. Otherwise it isn't published, unless you use `--allow-encrypted-output`.
    - The tool reports whether the Public label ID was found in the PDF's metadata:
      - **"Public label found in the PDF"**: confirmed.
-     - **"no label found in the PDF's metadata"**: the PDF was still published (its content comes from the Public copy), but check its label in Edge or File Explorer. Microsoft documents that PDFs made with File > Save As / Export inherit the label ([Microsoft Learn: PDF support](https://learn.microsoft.com/purview/sensitivity-labels-office-apps#pdf-support)). It doesn't say whether the scripting call does the same, so this is checked on every PDF rather than assumed.
+     - **"no label found in the PDF's metadata"**: the PDF was still published (its content comes from the Public copy), but check its label in Edge or File Explorer.
+
+   What Microsoft documents:
+   - PDFs made with File > Save As / Export > PDF inherit the label ([Microsoft Learn: PDF support](https://learn.microsoft.com/purview/sensitivity-labels-office-apps#pdf-support)).
+   - **Word's scripting call:** [`Document.ExportAsFixedFormat`](https://learn.microsoft.com/office/vba/api/word.document.exportasfixedformat) says its `KeepIRM` argument "also specifies whether to copy labels to the PDF". The tool sets it to True.
+   - **Excel's scripting call:** [`Workbook.ExportAsFixedFormat`](https://learn.microsoft.com/office/vba/api/excel.workbook.exportasfixedformat) has no such argument, and its page doesn't say whether the label is copied.
+
+   That's why the tool checks every PDF instead of assuming. For Excel especially, the check is what confirms the label.
 4. A PDF problem never stops the Word/Excel copy. It is reported on its own line.
 
 Summary statuses for PDFs:
@@ -154,7 +161,7 @@ The `_SB` copies are unencrypted and still contain PII until your masking app ha
 | `Expected the configured Restricted label, but … reports …` | The file's label isn't one in `labels.json` | Check the IDs with `inspect` |
 | `Output already exists` | An `_SB` file is already there | Delete or move it, or use `--output-dir` |
 | `password-protected in the zip` | The zip entry needs a password | Unzip it yourself, then give the folder |
-| `could not save the Public copy as PDF` | Office's PDF export failed (for example, an Excel workbook with nothing to print) | The `_SB` Word/Excel copy is fine; make the PDF from it in Office |
+| `could not save the Public copy as PDF` | Office's PDF export failed. Microsoft documents one cause for Excel: the PDF add-in isn't installed. The full Office error is in the message | The `_SB` Word/Excel copy is fine; make the PDF from it in Office (File > Export > PDF) |
 | `PDF not published: it still names the Restricted label` | Office put the old label in the PDF | Report it; make the PDF in Office from the `_SB` copy and check its label |
 | `The PDF Office saved is … encrypted` | AMEX Public encrypts, or your rights keep the PDF encrypted | Same as for still-encrypted Office copies |
 | `no Word or Excel file named … next to it` | The PDF's original isn't in the folder or zip | Put the original next to it with the same name, or use the Purview client |

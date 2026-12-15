@@ -720,7 +720,7 @@ class ExcelApp:
             XL_TYPE_PDF,          # Type
             str(path),            # Filename
             XL_QUALITY_STANDARD,  # Quality
-            True,                 # IncludeDocProperties (the label is carried with the document properties)
+            True,                 # IncludeDocProperties. Excel's method has no KeepIRM: the PDF's label is checked
             False,                # IgnorePrintAreas
             missing,              # From
             missing,              # To
@@ -792,7 +792,7 @@ class WordApp:
             1,                              # To
             WD_EXPORT_DOCUMENT_CONTENT,     # Item: the document, without comment or tracked-change markup
             True,                           # IncludeDocProps (the label is carried with the document properties)
-            True,                           # KeepIRM: keep protection if the label has any
+            True,                           # KeepIRM: for PDF, also copies the label (documented by Microsoft)
             WD_EXPORT_CREATE_NO_BOOKMARKS,  # CreateBookmarks
             True,                           # DocStructureTags
             True,                           # BitmapMissingFonts
