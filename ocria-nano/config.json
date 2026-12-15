@@ -1,0 +1,28 @@
+{
+  "name": "OCRia-nano-1.5",
+  "package": "ocria-nano",
+  "library": "liteparse",
+  "install": "lit models pull ocria-nano",
+  "runtime": "onnxruntime",
+  "components": {
+    "detector": "det.onnx",
+    "router": "router.onnx",
+    "recognizers": {
+      "latin": "rec_latin.onnx",
+      "cjk": "rec_cjk.onnx",
+      "rtl": "rec_rtl.onnx",
+      "world": "rec_world.onnx"
+    },
+    "layout": [
+      "tablenet.onnx",
+      "tablenet_axial.bin"
+    ],
+    "recognizers_x86_no_vnni": {
+      "latin": "rec_latin.u8.onnx",
+      "cjk": "rec_cjk.u8.onnx",
+      "rtl": "rec_rtl.u8.onnx",
+      "world": "rec_world.u8.onnx"
+    }
+  },
+  "version": "1.5.1"
+}
