@@ -54,9 +54,8 @@ STATUSES = {
                           "Intact Microsoft Purview/RMS-protected PDF: an unencrypted cover page with the "
                           "real document embedded as an encrypted payload. Browsers and PDF libraries "
                           "can only show the cover page.",
-                          "Open in a Purview-aware reader (e.g. Adobe Acrobat Reader with the Microsoft "
-                          "Purview Information Protection plug-in) while signed in with an account that has "
-                          "rights. If that fails, check sign-in, network and whether your rights have expired."),
+                          "Open it in a Purview-aware reader (Adobe Acrobat Reader opens your files) while "
+                          "signed in with an account that has rights. If that fails, check sign-in, network and whether your rights have expired."),
     "PURVIEW_PAYLOAD_DAMAGED": ("damaged",
                                 "Purview-protected PDF whose encrypted payload is missing, empty or cut short.",
                                 "The bytes are damaged; restore from a backup or the source system."),

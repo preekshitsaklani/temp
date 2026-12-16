@@ -7,6 +7,7 @@ Give it a **file**, a **folder** or a **.zip**. For every Excel and Word file it
 | `relabel.py` | The tool: `inspect` (show labels, read-only) and `relabel` (Restricted → Public) |
 | `diagnose.py` | Environment checks if something doesn't work: Python, pywin32, Excel/Word labeling support |
 | `make_synthetic.py` | Test files with fictional data only (`.xlsx`, `.docx`) |
+| `pdf_doctor.py` | Protected-PDF diagnostics, integrity baselines, verified backups, readiness check, redaction hook (§10) |
 
 Everything runs inside one Python process: no CMD, PowerShell, batch files or child processes. You can use your IDE's **Run** button.
 
@@ -186,7 +187,7 @@ For anything else, run `python diagnose.py --file <file>`. It prints each step's
 - the command line and `RUN_CONFIG`.
 
 **What was tested where:**
-- **Here (Linux):** all 125 tests pass. The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
+- **Here (Linux):** all 166 tests pass (125 for `relabel.py`, 41 for `pdfguard`). The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
 - **Not tested here: real Excel, Word or Purview**, including whether Office's PDF export carries the label when called from a script. No Windows or Office is available in this environment. Do the checks below.
 
 **Before real data, on Windows with fictional data only:**
@@ -228,3 +229,41 @@ The call returns `202 Accepted`, and the label change completes in the backgroun
 ## 9. Earlier issue: `CreateJobObject` traceback
 
 The first version ran Excel through a hidden worker process and created a Windows Job Object (`relabel.py:185`). That call is unnecessary for labeling, and it is the kind of process-control call that endpoint security watches. It was removed, along with process enumeration and terminate/quota handles. The tool now runs a dedicated hidden Office instance in a thread, with a watchdog that can stop only that instance. `python diagnose.py --probe-job-object` reproduces the old call with full error codes.
+
+## 10. Protected PDFs: `pdf_doctor.py` (diagnose, protect, redact)
+
+This is for "the PDF corrupts after a few opens", slow opening, and getting a protected PDF ready for a presentation. The full investigation, the ranked hypotheses and the design are in [`docs/PDF_RELIABILITY_REPORT.md`](docs/PDF_RELIABILITY_REPORT.md).
+
+The tool:
+- reads originals read-only;
+- never decrypts Purview content;
+- never uses a virtual printer;
+- never sends anything over the network.
+
+**Install** (optional packages; the byte-level checks work without them):
+
+```python
+import subprocess, sys
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", r"C:\path\to\amex-relabel\requirements-pdf.txt"])
+```
+
+PyMuPDF is AGPL-3.0 or commercially licensed by Artifex. Have your organization confirm the licence for internal use.
+
+**Run:** open `pdf_doctor.py`, edit `RUN_CONFIG` (`mode` and `paths`), and press Run.
+
+| `mode` | What it does | Writes |
+|---|---|---|
+| `diagnose` | Status and evidence: damaged, access-blocked (Purview, password, lock, online-only) or fine | report only |
+| `reproduce` | Reads and parses the file `repeat` times and confirms the bytes never change | report only |
+| `watch` | Lists every change to the file while you open it in Acrobat | report only |
+| `baseline` / `verify` | Records SHA-256 hashes, or compares files with them | `baseline.json` |
+| `backup` | Byte-for-byte copy into the vault, verified and read-only (stays encrypted) | vault copy |
+| `readiness` | Pre-presentation check: intact, unchanged, local, unlocked, backed up | report only |
+| `perf` | Times read, hash and parse, and snapshots the viewer, sync and antivirus processes | report only |
+| `redact` | Permanent redaction of **readable** PDFs with your own detector (`masker` = `"module:function"`) to `<name>_REDACTED.pdf` | new file only |
+
+Everything goes under `work_dir` (default `%LOCALAPPDATA%\PdfGuard`): reports, the audit log, the manifest, the vault and staging. Exit code 0 means everything is fine; 1 means at least one file needs attention.
+
+**Your masker:** a function `find_pii(page_text) -> list of substrings or (start, end) offsets`, kept in your own module. Redaction is refused for protected, encrypted or permission-restricted PDFs. It fails closed when an item can't be located, when a page is image-only (unless `allow_image_pages`), or when anything detected is still present after redaction. The output is unlabeled: apply the approved label through a supported route.
+
+**Testing:** 41 tests in `tests/test_pdfguard.py` use synthetic files only. They cover good, password, permission-restricted, Purview look-alike, truncated, zero-filled, empty, HTML-renamed, OLE-renamed, malformed and damaged-xref files; repeated-open stability; watch; baseline, backup and restore; readiness; redaction; and the CLI. The Purview sample is a look-alike, not a real protected file. Nothing has been run on Windows, Acrobat or Purview yet: §7 of the report lists the steps for your laptop.
