@@ -1,0 +1,6 @@
+# pdf_doctor / pdfguard. Byte-level checks work with no packages; these add the rest.
+# PyMuPDF: structural parsing and redaction. Licensed AGPL-3.0 or commercially by Artifex:
+# have your organization confirm the licence before internal use.
+pymupdf>=1.24
+# psutil: optional process snapshots in "perf" mode.
+psutil>=5.9
