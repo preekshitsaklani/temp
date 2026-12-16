@@ -223,7 +223,7 @@ Error messages identify an item by a short hash, never by its text.
 
 ## 7. Running it on the laptop (no shell)
 
-1. Install PyMuPDF and psutil into your IDE's interpreter (README section 10). PyMuPDF is AGPL-3.0 or commercially licensed, so check internal use with your organization.
+1. Install `requirements-pdf.txt` into your IDE's interpreter (README section 10). That installs pypdf, cryptography and psutil. If PyMuPDF is allowed, install it as well, for redaction. Every step below except redaction works without PyMuPDF.
 2. Open `pdf_doctor.py`, set `RUN_CONFIG["paths"]` to the PDF, and set `mode`, running these one at a time:
    1. `diagnose` on `test.pdf`. Expect `PURVIEW_PROTECTED`, "embedded encrypted payload present".
    2. `baseline`, then `backup`. A verified read-only copy goes into `%LOCALAPPDATA%\PdfGuard\vault`. It keeps its encryption. Confirm your data policy allows a local copy there.
@@ -244,7 +244,8 @@ Error messages identify an item by a short hash, never by its text.
 | **hashlib, tempfile, pathlib/os** | **Used.** Hashes, private staging, exclusive create. |
 | **psutil** | **Used (optional).** Process snapshots. |
 | **pywin32** | **Used** by `relabel.py` for Office's documented label and export APIs. File attributes come from `os.stat` (no pywin32 needed). |
-| pypdf / pdfplumber | Not needed. PyMuPDF covers parsing and is the one that does real redaction. Neither decrypts Purview content. |
+| **pypdf** | **Used as the fallback parser** when PyMuPDF is blocked: strict/lenient parse (to detect repairs), encryption and permissions, page count, embedded payload. It can't permanently redact, so redaction stays PyMuPDF-only. |
+| pdfplumber | Not needed. Extraction only, built on pdfminer. Neither it nor pypdf decrypts Purview content. |
 | **Adobe interfaces** | Acrobat Reader "does not support OLE automation, except for the PDF browser controls provided in the AcroPDF object" [Documented, Adobe]. The `AcroExch` objects need paid Acrobat. Not used. |
 | pywinauto / pyautogui / UI Automation | Rejected. Driving Acrobat's UI would mainly serve to automate print or export, which is the circumvention in section 2. UI scripting is also brittle for a presentation-critical flow. |
 | MIP SDK | Not used, as you preferred. It is the supported programmatic decryption route (C++/.NET/Java; needs an app registration and rights such as EXTRACT/OWNER). Only relevant if IT approves a headless decrypt workflow. |

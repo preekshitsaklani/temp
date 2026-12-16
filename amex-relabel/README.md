@@ -187,7 +187,7 @@ For anything else, run `python diagnose.py --file <file>`. It prints each step's
 - the command line and `RUN_CONFIG`.
 
 **What was tested where:**
-- **Here (Linux):** all 166 tests pass (125 for `relabel.py`, 41 for `pdfguard`). The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
+- **Here (Linux):** all 178 tests pass (125 for `relabel.py`, 53 for `pdfguard`). The command line was also run on a synthetic `.zip` and on PDFs (`inspect` and `relabel`).
 - **Not tested here: real Excel, Word or Purview**, including whether Office's PDF export carries the label when called from a script. No Windows or Office is available in this environment. Do the checks below.
 
 **Before real data, on Windows with fictional data only:**
@@ -240,14 +240,25 @@ The tool:
 - never uses a virtual printer;
 - never sends anything over the network.
 
-**Install** (optional packages; the byte-level checks work without them):
+**Install** (all optional; the byte-level checks work with no packages at all):
+
+| Package | Gives you | Licence |
+|---|---|---|
+| none | Every mode except `redact`. Detects empty, zero-filled, truncated, HTML/Office-renamed and Purview-wrapped files, plus locks and online-only files. Hashes, baselines, backups, readiness, watch. | — |
+| `pypdf` + `cryptography` | Adds structural checks: parse errors, repaired files, password vs. permissions, page count, payload present | BSD / Apache-BSD |
+| `pymupdf` | The same checks, plus **redaction** | AGPL-3.0 or commercial (check with your organization) |
+| `psutil` | Process snapshots in `perf` | BSD |
+
+`requirements-pdf.txt` installs the pypdf option. If your office proxy blocks PyMuPDF, use that one:
 
 ```python
 import subprocess, sys
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", r"C:\path\to\amex-relabel\requirements-pdf.txt"])
 ```
 
-PyMuPDF is AGPL-3.0 or commercially licensed by Artifex. Have your organization confirm the licence for internal use.
+The parser is chosen automatically: PyMuPDF if installed, otherwise pypdf, otherwise byte checks only. `diagnose` prints which one was used. If pip can't reach any package index, ask IT whether there is an approved internal mirror. Don't route around the proxy.
+
+Redaction needs PyMuPDF. pypdf can't remove text from a page; it could only draw a box over the text, which leaves it underneath, so it isn't used for redaction.
 
 **Run:** open `pdf_doctor.py`, edit `RUN_CONFIG` (`mode` and `paths`), and press Run.
 
@@ -266,4 +277,4 @@ Everything goes under `work_dir` (default `%LOCALAPPDATA%\PdfGuard`): reports, t
 
 **Your masker:** a function `find_pii(page_text) -> list of substrings or (start, end) offsets`, kept in your own module. Redaction is refused for protected, encrypted or permission-restricted PDFs. It fails closed when an item can't be located, when a page is image-only (unless `allow_image_pages`), or when anything detected is still present after redaction. The output is unlabeled: apply the approved label through a supported route.
 
-**Testing:** 41 tests in `tests/test_pdfguard.py` use synthetic files only. They cover good, password, permission-restricted, Purview look-alike, truncated, zero-filled, empty, HTML-renamed, OLE-renamed, malformed and damaged-xref files; repeated-open stability; watch; baseline, backup and restore; readiness; redaction; and the CLI. The Purview sample is a look-alike, not a real protected file. Nothing has been run on Windows, Acrobat or Purview yet: §7 of the report lists the steps for your laptop.
+**Testing:** 53 tests in `tests/test_pdfguard.py` (detection tests run under both PyMuPDF and pypdf) use synthetic files only. They cover good, password, permission-restricted, Purview look-alike, truncated, zero-filled, empty, HTML-renamed, OLE-renamed, malformed and damaged-xref files; repeated-open stability; watch; baseline, backup and restore; readiness; redaction; and the CLI. The Purview sample is a look-alike, not a real protected file. Nothing has been run on Windows, Acrobat or Purview yet: §7 of the report lists the steps for your laptop.

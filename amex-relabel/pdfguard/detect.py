@@ -21,6 +21,12 @@ try:                                    # Optional: structural parsing. Byte che
     import pymupdf
 except ImportError:                     # pragma: no cover - depends on the machine
     pymupdf = None
+try:                                    # Fallback parser: pure Python, BSD licence (pip install pypdf).
+    import pypdf
+except ImportError:                     # pragma: no cover
+    pypdf = None
+
+BACKEND = "auto"                        # "auto" (PyMuPDF, else pypdf), "pymupdf", "pypdf" or "bytes"
 
 MAX_READ_BYTES = 1024 * 1024 * 1024     # Refuse to load files over 1 GB into memory.
 
@@ -305,11 +311,28 @@ def diagnose(path, read_cloud_only=False):
         finding.evidence.extend(tail_problems)
         return finding
 
-    if pymupdf is None:
-        finding.evidence.append("PyMuPDF is not installed: structure not parsed (byte checks only)")
+    parser = backend()
+    if parser == "pypdf":
+        return _structure_pypdf(data, finding, purview, encrypted)
+    if parser is None:
+        finding.evidence.append("no PDF parser installed (PyMuPDF or pypdf): structure not parsed, byte checks only")
         finding.status = "PURVIEW_PROTECTED" if purview else "PASSWORD_PROTECTED" if encrypted else "OK"
         return finding
+    return _structure_pymupdf(data, finding, purview, encrypted)
 
+
+def backend():
+    """The structural parser in use: 'pymupdf', 'pypdf' or None (byte checks only)."""
+    if BACKEND == "bytes":
+        return None
+    if BACKEND in ("auto", "pymupdf") and pymupdf is not None:
+        return "pymupdf"
+    if BACKEND in ("auto", "pypdf") and pypdf is not None:
+        return "pypdf"
+    return None
+
+
+def _structure_pymupdf(data, finding, purview, encrypted):
     doc, repaired, warnings, error = parse(data)
     if error:
         finding.status = "PURVIEW_PAYLOAD_DAMAGED" if purview else "MALFORMED"
@@ -346,6 +369,103 @@ def diagnose(path, read_cloud_only=False):
         return finding
     finally:
         doc.close()
+
+
+def _structure_pypdf(data, finding, purview, encrypted):
+    """Same checks as the PyMuPDF path, with pypdf. 'Repaired' = strict parsing fails, lenient succeeds."""
+    import io
+    import logging
+    finding.evidence.append("parsed with pypdf")
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("pypdf")
+    logger.addHandler(handler)
+    old_level, old_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False                      # keep parser chatter out of the console
+    try:
+        repaired = False
+        try:
+            reader = pypdf.PdfReader(io.BytesIO(data), strict=True)
+            _touch_pages(reader)
+        except Exception as strict_error:
+            repaired = True
+            try:
+                reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
+                _touch_pages(reader)
+            except Exception as exc:
+                if type(exc).__name__ == "DependencyError" and encrypted:
+                    finding.status = "PASSWORD_PROTECTED"      # Encrypted; not damaged. Say what is missing.
+                    finding.evidence.append(f"encrypted; cannot test for an open password ({exc}; "
+                                            "install 'cryptography' to check)")
+                    return finding
+                finding.status = "PURVIEW_PAYLOAD_DAMAGED" if purview else "MALFORMED"
+                finding.evidence.append(f"parser error: {type(exc).__name__}: {exc}")
+                return finding
+            finding.evidence.append(f"strict parsing failed ({type(strict_error).__name__}: "
+                                    f"{str(strict_error)[:150]}); readable only leniently")
+        if reader.is_encrypted:
+            encrypted = True
+            try:
+                opened = reader.decrypt("")
+            except Exception as exc:              # e.g. AES needs the 'cryptography' package
+                finding.status = "PASSWORD_PROTECTED"
+                finding.evidence.append(f"encrypted; cannot test for an open password ({type(exc).__name__}: "
+                                        f"{str(exc)[:150]})")
+                return finding
+            if not opened:
+                finding.status = "PASSWORD_PROTECTED"
+                finding.evidence.append("a password is required to open it")
+                return finding
+            finding.evidence.append(f"encrypted without an open password; permissions "
+                                    f"{reader.user_access_permissions!r}")
+        finding.pages = len(reader.pages)
+        if purview:
+            finding.status = "PURVIEW_PROTECTED" if _pypdf_payload(reader, finding) else "PURVIEW_PAYLOAD_DAMAGED"
+            return finding
+        for number, page in enumerate(reader.pages):
+            try:
+                page.extract_text()
+            except Exception as exc:
+                finding.status = "MALFORMED"
+                finding.evidence.append(f"page {number + 1} cannot be read: {type(exc).__name__}: {exc}")
+                return finding
+        if messages:
+            finding.evidence.append("parser warnings: " + " | ".join(messages)[:400])
+        if encrypted:
+            finding.status = "PERMISSIONS_RESTRICTED"
+        elif repaired:
+            finding.status = "OK_REPAIRED"
+        return finding
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+
+
+def _touch_pages(reader):
+    """Load the page tree, unless the file is encrypted (pypdf can only do that after decrypt)."""
+    if not reader.is_encrypted:
+        len(reader.pages)
+
+
+def _pypdf_payload(reader, finding):
+    """pypdf version of check_payload: the embedded payload must exist and be non-empty. Never decrypted."""
+    try:
+        attachments = reader.attachments
+        sizes = [len(blob) for blobs in attachments.values() for blob in blobs]
+    except Exception as exc:
+        finding.evidence.append(f"embedded payload cannot be read: {type(exc).__name__}")
+        return False
+    if not sizes:
+        finding.evidence.append("wrapper has no embedded payload file")
+        return False
+    if min(sizes) == 0:
+        finding.evidence.append("embedded payload is empty")
+        return False
+    finding.evidence.append(f"embedded encrypted payload present ({', '.join(map(str, sizes))} bytes); not decrypted")
+    return True
 
 
 def repeated_open(path, times=5):

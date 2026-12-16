@@ -46,14 +46,21 @@ def time_file(path, repeats=3):
         hashlib.sha256(data).hexdigest()
         run["read_hash_s"] = round(time.perf_counter() - start, 5)
         run["bytes"] = len(data)
-        if detect.pymupdf is not None and data.startswith(detect.PDF_MAGIC):
+        parser = detect.backend()
+        if parser and data.startswith(detect.PDF_MAGIC):
             start = time.perf_counter()
             try:
-                doc = detect.pymupdf.open(stream=data, filetype="pdf")
-                for page in doc:
-                    page.get_text("text")
-                doc.close()
+                if parser == "pymupdf":
+                    doc = detect.pymupdf.open(stream=data, filetype="pdf")
+                    for page in doc:
+                        page.get_text("text")
+                    doc.close()
+                else:
+                    import io
+                    for page in detect.pypdf.PdfReader(io.BytesIO(data)).pages:
+                        page.extract_text()
                 run["parse_s"] = round(time.perf_counter() - start, 5)
+                run["parser"] = parser
             except Exception as exc:
                 run["parse_error"] = type(exc).__name__
         result["runs"].append(run)

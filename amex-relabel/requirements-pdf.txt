@@ -1,6 +1,14 @@
-# pdf_doctor / pdfguard. Byte-level checks work with no packages; these add the rest.
-# PyMuPDF: structural parsing and redaction. Licensed AGPL-3.0 or commercially by Artifex:
-# have your organization confirm the licence before internal use.
-pymupdf>=1.24
-# psutil: optional process snapshots in "perf" mode.
+# pdf_doctor / pdfguard. The byte-level checks need no packages; these add structural checks.
+#
+# Option A (full features, including redaction): PyMuPDF.
+#   Licensed AGPL-3.0 or commercially by Artifex: have your organization confirm the licence.
+#   pymupdf>=1.24
+#
+# Option B (if PyMuPDF is blocked): pypdf, pure Python, BSD licence. Diagnose, reproduce, verify,
+# readiness and perf all work with it; redaction does not (pypdf cannot remove text from a page).
+# 'cryptography' lets pypdf check AES-encrypted PDFs (Apache/BSD licence).
+pypdf>=4.0
+cryptography>=3.1
+#
+# Optional: process snapshots in "perf" mode.
 psutil>=5.9

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 from types import SimpleNamespace
+import importlib.util
 import unittest
 import zipfile
 import zlib
@@ -609,6 +610,8 @@ class HelperTests(Base):
         plain.write_bytes(PLAIN_BYTES)
         self.assertEqual(relabel.file_container(plain), "zip")
 
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl") and importlib.util.find_spec("docx"),
+                         "openpyxl and python-docx (requirements-dev.txt) are not installed")
     def test_python_read_check_on_real_synthetic_files(self):
         xlsx = make_synthetic.build(self.folder / "syn.xlsx", 5)
         docx_path = make_synthetic.build_docx(self.folder / "syn.docx", 5)

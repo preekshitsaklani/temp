@@ -87,7 +87,9 @@ def _fingerprint(value):
 def redact_pdf(source, destination, detector, staging_dir=None, allow_image_pages=False, audit=None):
     """Redact `source` into the new file `destination`. Returns a report dict (no PII in it)."""
     if pymupdf is None:
-        raise RedactionError("PyMuPDF is required for redaction (pip install pymupdf).")
+        raise RedactionError("Redaction needs PyMuPDF, which is not installed. pypdf cannot permanently remove "
+                             "text from a page, so it is not used for redaction. Diagnose, verify, backup, "
+                             "readiness and the other modes work without PyMuPDF.")
     detector = load_detector(detector)
     source, destination = os.fspath(source), os.fspath(destination)
     if os.path.abspath(source) == os.path.abspath(destination):

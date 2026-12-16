@@ -206,6 +206,68 @@ class StructuralDetectionTests(Tmp):
         self.assertEqual(integrity.sha256_file(path), before)
 
 
+try:
+    import pypdf
+except ImportError:
+    pypdf = None
+import importlib.util
+HAVE_CRYPTO = importlib.util.find_spec("cryptography") is not None   # pypdf needs it for AES files
+
+
+@unittest.skipIf(pypdf is None, "pypdf not installed")
+class PypdfStructuralTests(StructuralDetectionTests):
+    """Same structural tests, with pypdf as the parser (for machines where PyMuPDF can't be installed)."""
+
+    def setUp(self):
+        super().setUp()
+        self._backend, detect.BACKEND = detect.BACKEND, "pypdf"
+
+    def tearDown(self):
+        detect.BACKEND = self._backend
+        super().tearDown()
+
+    def test_backend_is_pypdf(self):
+        self.assertEqual(detect.backend(), "pypdf")
+        self.assertIn("parsed with pypdf", detect.diagnose(build_pdf(self.path("ok.pdf"))).evidence)
+
+    def test_permissions_only_encryption(self):
+        path = build_pdf(self.path("perm.pdf"), encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                         owner_pw="owner-synthetic", permissions=pymupdf.PDF_PERM_PRINT)
+        f = detect.diagnose(path)
+        if HAVE_CRYPTO:
+            self.assertEqual(f.status, "PERMISSIONS_RESTRICTED")
+        else:                                # can't test AES without 'cryptography': reported, not guessed
+            self.assertEqual(f.status, "PASSWORD_PROTECTED")
+            self.assertTrue(any("cannot test" in e for e in f.evidence))
+
+
+@needs_pymupdf
+class ByteOnlyFallbackTests(Tmp):
+    """With no parser at all, the byte checks still separate damage from protection."""
+
+    def setUp(self):
+        super().setUp()
+        self._backend, detect.BACKEND = detect.BACKEND, "bytes"
+
+    def tearDown(self):
+        detect.BACKEND = self._backend
+        super().tearDown()
+
+    def test_statuses(self):
+        self.assertEqual(detect.diagnose(build_pdf(self.path("ok.pdf"))).status, "OK")
+        self.assertEqual(detect.diagnose(build_purview_lookalike(self.path("p.pdf"))).status, "PURVIEW_PROTECTED")
+        self.assertEqual(detect.diagnose(self.write("e.pdf", b"")).status, "EMPTY")
+
+    def test_redaction_explains_what_is_missing(self):
+        original, redact.pymupdf = redact.pymupdf, None
+        try:
+            with self.assertRaises(redact.RedactionError) as ctx:
+                redact.redact_pdf(build_pdf(self.path("in.pdf")), self.path("out.pdf"), fake_detector)
+        finally:
+            redact.pymupdf = original
+        self.assertIn("pypdf cannot permanently remove", str(ctx.exception))
+
+
 @needs_pymupdf
 class IntegrityTests(Tmp):
     def test_baseline_then_unchanged(self):
